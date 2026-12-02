@@ -209,6 +209,7 @@ router.post('/:orderId/verify-rider', protect, async(req,res)=>{
   if(!order||order.environment!==await getEnvironmentMode()||order.paymentStatus!=='escrow_held'||(order.environment==='testing'&&order.isSimulatedPayment!==true))return res.status(409).json({message:'Order is not eligible for rider handover in the current environment.'})
   const changed=await Delivery.updateOne({_id:delivery._id,status:'accepted',rider:rider._id,sellerIdentityVerifiedAt:null},{$set:{sellerIdentityVerifiedAt:new Date(),sellerIdentityVerifiedBy:req.user.id,riderPhotoAtAssignment:rider.photoUrl}})
   if(changed.modifiedCount!==1)return res.status(409).json({message:'Already verified or assignment changed.'})
+  notify(req.app,{recipient:rider._id,recipientModel:'Rider',type:'rider_verified',title:'Seller confirmed you',message:'The seller verified your identity. You can collect the package now.',data:{deliveryId:String(delivery._id)},dedupeKey:`rider_verified:${delivery._id}:${Date.now()}`})
   return res.json({verified:true,message:'Seller confirmed that the rider matches the approved photograph. Item handover is now permitted.'})
  }catch(e){return res.status(500).json({message:'Unable to record identity verification.'})}
 })
