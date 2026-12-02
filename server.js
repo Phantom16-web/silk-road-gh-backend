@@ -143,6 +143,8 @@ registerIo(io)
 startSettlementSweeper()
 app.set("sellerSockets", sellerSockets)
 app.use(helmet())
+// Responses that depend on who is signed in must never be stored by a browser, proxy or CDN.
+app.use("/api", (req, res, next) => { if (req.headers.authorization) { res.setHeader("Cache-Control", "no-store"); res.setHeader("Vary", "Authorization") } next() })
 app.use(cors({ origin: allowedOrigins, credentials: true }))
 app.use("/api/paystack/webhook", paystackWebhookRoutes)
 app.use(express.json())
