@@ -73,7 +73,7 @@ router.get("/seller/orders", protect, async (req,res)=>{
     const ids=orders.map(o=>o._id)
     const [fundings,deliveries]=await Promise.all([
       RiderFundingChoice.find({order:{$in:ids}}).select("order status quotedFee").lean(),
-      Delivery.find({order:{$in:ids},status:{$ne:"cancelled"}}).sort({createdAt:-1}).select("order status deliveryFee rider pickedUpAt").populate("rider","name vehicle photoUrl phone").lean(),
+      Delivery.find({order:{$in:ids},status:{$ne:"cancelled"}}).sort({createdAt:-1}).select("order status deliveryFee rider pickedUpAt sellerIdentityVerifiedAt").populate("rider","name vehicle photoUrl phone").lean(),
     ])
     const fundingByOrder=new Map(fundings.map(f=>[String(f.order),f]))
     const deliveryByOrder=new Map();for(const d of deliveries)if(!deliveryByOrder.has(String(d.order)))deliveryByOrder.set(String(d.order),d)
@@ -88,7 +88,7 @@ router.get("/seller/orders", protect, async (req,res)=>{
         createdAt:o.createdAt,deliveryMethod:o.deliveryMethod,
         buyerName:o.payerName||"Buyer",buyerPhone:o.payerPhone||"",location:o.location||"",landmark:o.landmark||"",
         riderFunding:f?{status:f.status,quotedFee:f.quotedFee}:null,
-        delivery:d?{id:String(d._id),status:d.status,fee:d.deliveryFee,rider:d.rider?{name:d.rider.name,vehicle:d.rider.vehicle,phone:d.rider.phone||"",photoUrl:d.rider.photoUrl||""}:null}:null,
+        delivery:d?{id:String(d._id),status:d.status,fee:d.deliveryFee,identityVerified:Boolean(d.sellerIdentityVerifiedAt),rider:d.rider?{name:d.rider.name,vehicle:d.rider.vehicle,phone:d.rider.phone||"",photoUrl:d.rider.photoUrl||""}:null}:null,
       }
     })
     return res.json({orders:results})
