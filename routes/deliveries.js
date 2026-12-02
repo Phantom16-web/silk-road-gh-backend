@@ -1150,6 +1150,10 @@ router.put(
         })
       }
 
+      // A new rider must always be verified by the seller. Never inherit an earlier rider's approval.
+      delivery.sellerIdentityVerifiedAt = null
+      delivery.sellerIdentityVerifiedBy = null
+      delivery.riderPhotoAtAssignment = null
       delivery.rider =
         riderId
 
@@ -1333,6 +1337,10 @@ router.put(
       delivery.pickedUpAt =
         null
 
+      // The seller approved THIS rider. The next rider must be verified from scratch.
+      delivery.sellerIdentityVerifiedAt = null
+      delivery.sellerIdentityVerifiedBy = null
+      delivery.riderPhotoAtAssignment = null
       await delivery.save()
 
       await Rider.findByIdAndUpdate(
