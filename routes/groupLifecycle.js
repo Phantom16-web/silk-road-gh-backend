@@ -257,7 +257,7 @@ router.get("/rider-delivery/:deliveryId/confirmation-context", async (req,res) =
 
 // Assigned rider confirms the buyer's per-order code. Rider JWTs are checked
 // against the approved Rider collection; seller tokens cannot use this route.
-router.post("/:checkoutId/orders/:orderId/confirm-rider-delivery", async (req,res) => {
+const confirmRiderDelivery = async (req,res) => {
   if (!isId(req.params.orderId) || !/^\d{6}$/.test(String(req.body?.deliveryCode||""))) return res.status(400).json({message:"Order ID and six-digit buyer code required."})
   const auth = String(req.headers.authorization||"")
   let riderId
@@ -289,7 +289,30 @@ router.post("/:checkoutId/orders/:orderId/confirm-rider-delivery", async (req,re
     record.confirmedAt=now;record.otpHash=null;await record.save({session})
     return {verified:true,orderId:order.id,paymentStatus:"release_pending",riderFundingStatus:"delivery_confirmed",message:"Delivery confirmed. Seller and rider payouts are pending independent settlement."}
   })
-})
+}
+router.post("/:checkoutId/orders/:orderId/confirm-rider-delivery", confirmRiderDelivery)
+
+// Riders only know their delivery id, not the checkout. This resolves the order and checkout from the rider's OWN
+// delivery, then runs exactly the same confirmation as above (same token check, same code check, same transaction).
+const resolveRiderDelivery = async (req, res, next) => {
+  try {
+    const auth = String(req.headers.authorization || "")
+    let riderId
+    try { if (!auth.startsWith("Bearer ") || !process.env.JWT_SECRET) throw Error(); riderId = jwt.verify(auth.slice(7), process.env.JWT_SECRET)?.id } catch { return res.status(401).json({ message: "Rider authentication required." }) }
+    if (!isId(req.params.deliveryId) || !isId(riderId)) return res.status(400).json({ message: "Valid delivery required." })
+    const delivery = await Delivery.findOne({ _id: req.params.deliveryId, rider: riderId }).select("order").lean()
+    if (!delivery?.order) return res.status(404).json({ message: "Delivery not found for this rider account.", code: "NOT_FOUND" })
+    const group = await CheckoutGroup.findOne({ orderIds: delivery.order }).select("_id").lean()
+    if (!group) return res.status(404).json({ message: "This delivery is not part of a grouped checkout.", code: "NOT_GROUPED" })
+    req.params.orderId = String(delivery.order)
+    req.params.checkoutId = String(group._id)
+    return next()
+  } catch (err) {
+    console.error("resolveRiderDelivery failed:", err.message)
+    return res.status(500).json({ message: "Could not look up this delivery." })
+  }
+}
+router.post("/deliveries/:deliveryId/confirm-rider-delivery", resolveRiderDelivery, confirmRiderDelivery)
 
 // Admin records a seller payout ONLY after independently confirming a real outgoing transfer.
 router.post("/:checkoutId/orders/:orderId/record-payout", requireAdminAuth, requirePermission("manage_payments"), async (req, res) => {
