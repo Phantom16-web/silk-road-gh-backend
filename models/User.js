@@ -9,6 +9,9 @@ const userSchema = new mongoose.Schema({
   phone: { type: String },
   role: { type: String, enum: ["user", "support", "admin", "superadmin", "owner"], default: "user" },
   status: { type: String, enum: ["Active", "Suspended"], default: "Active" },
+  // Seller reputation from real (live) buyer reviews.
+  sellerRating: { type: Number, default: 0, min: 0, max: 5 },
+  sellerReviewCount: { type: Number, default: 0, min: 0 },
   createdAt: { type: Date, default: Date.now },
 }, { timestamps: true })
 
