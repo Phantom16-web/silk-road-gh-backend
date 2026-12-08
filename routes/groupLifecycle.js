@@ -17,7 +17,7 @@ import RiderFundingChoice from "../models/RiderFundingChoice.js"
 import GroupAuditEvent from "../models/GroupAuditEvent.js"
 import Payment from "../models/Payment.js"
 import { getEnvironmentMode } from "../models/Environment.js"
-import { notifyDeliveryCode, notifyDeliveryConfirmed } from "../services/orderEvents.js"
+import { notifyDeliveryCode, notifyDeliveryConfirmed, notifyRiderLeft } from "../services/orderEvents.js"
 import { autoSettleOrder } from "../services/autoSettlement.js"
 const router = express.Router()
 router.use("/rider-funding", groupRiderFunding)
@@ -65,7 +65,7 @@ router.get("/seller/orders", protect, async (req,res)=>{
     const orders=await Order.find({
       seller:req.user.id,
       paymentStatus:{$in:["escrow_held","release_pending","released"]}
-    }).select("_id seller listing amount sellerAmount paymentStatus fulfillmentStatus environment createdAt payerName payerPhone location landmark deliveryMethod").populate("listing","title image images").sort({createdAt:-1}).limit(200).lean()
+    }).select("_id seller listing amount sellerAmount paymentStatus fulfillmentStatus environment createdAt payerName payerPhone location landmark extraInfo deliveryMethod").populate("listing","title image images").sort({createdAt:-1}).limit(200).lean()
     if(!orders.length)return res.json({orders:[]})
     const groups=await CheckoutGroup.find({orderIds:{$in:orders.map(o=>o._id)}}).select("_id orderIds status environment").lean()
     const groupByOrder=new Map()
@@ -86,7 +86,7 @@ router.get("/seller/orders", protect, async (req,res)=>{
         paymentStatus:o.paymentStatus,fulfillmentStatus:o.fulfillmentStatus,
         groupStatus:groupByOrder.get(String(o._id)).status,environment:o.environment,
         createdAt:o.createdAt,deliveryMethod:o.deliveryMethod,
-        buyerName:o.payerName||"Buyer",buyerPhone:o.payerPhone||"",location:o.location||"",landmark:o.landmark||"",
+        buyerName:o.payerName||"Buyer",buyerPhone:o.payerPhone||"",location:o.location||"",landmark:o.landmark||"",buyerNote:o.extraInfo||"",
         riderFunding:f?{status:f.status,quotedFee:f.quotedFee}:null,
         delivery:d?{id:String(d._id),status:d.status,fee:d.deliveryFee,identityVerified:Boolean(d.sellerIdentityVerifiedAt),rider:d.rider?{name:d.rider.name,vehicle:d.rider.vehicle,phone:d.rider.phone||"",photoUrl:d.rider.photoUrl||""}:null}:null,
       }
@@ -313,6 +313,39 @@ const resolveRiderDelivery = async (req, res, next) => {
   }
 }
 router.post("/deliveries/:deliveryId/confirm-rider-delivery", resolveRiderDelivery, confirmRiderDelivery)
+
+// A rider who reached the buyer but cannot finish (the code expired, the buyer is unreachable, something went wrong)
+// can leave. They are NOT paid for this delivery. The order goes back to the seller, who can confirm it themselves
+// with the buyer's code or request another rider. Before pickup, riders use the normal "cancel" instead.
+const riderLeave = async (req, res) => {
+  let riderId
+  try { riderId = jwt.verify(String(req.headers.authorization || "").slice(7), process.env.JWT_SECRET)?.id } catch { return res.status(401).json({ message: "Rider authentication required." }) }
+  const session = await mongoose.startSession()
+  try {
+    let result
+    await session.withTransaction(async () => {
+      const delivery = await Delivery.findOne({ _id: req.params.deliveryId, rider: riderId, status: "delivered" }).session(session)
+      if (!delivery) throw error("You can only leave once you've arrived at the buyer. Before that, use Cancel delivery.")
+      const order = await Order.findById(delivery.order).session(session)
+      if (!order || order.paymentStatus !== "escrow_held" || order.fulfillmentStatus !== "delivered_pending_otp") throw error("This order is no longer waiting for the buyer's code.")
+      const note = `[RIDER LEFT ${new Date().toISOString()}] The rider left before the buyer's code was entered. No rider payment was made.`
+      const cancelled = await Delivery.updateOne({ _id: delivery._id, status: "delivered", rider: riderId }, { $set: { status: "cancelled", sellerIdentityVerifiedAt: null, sellerIdentityVerifiedBy: null, notes: [delivery.notes || "", note].filter(Boolean).join("\n").slice(-3000) } }, { session })
+      if (cancelled.modifiedCount !== 1) throw error("This delivery changed. Refresh and try again.")
+      await Rider.updateOne({ _id: riderId, activeDelivery: delivery._id }, { $set: { activeDelivery: null } }, { session })
+      const moved = await Order.updateOne({ _id: order._id, fulfillmentStatus: "delivered_pending_otp" }, { $set: { fulfillmentStatus: "awaiting_delivery" } }, { session })
+      if (moved.modifiedCount !== 1) throw error("The order changed. Refresh and try again.")
+      await RiderFundingChoice.updateOne({ order: order._id, deliveryId: delivery._id, status: "dispatched" }, { $set: { status: "reserved", deliveryId: null } }, { session })
+      result = { orderId: String(order._id) }
+    })
+    notifyRiderLeft(result.orderId)
+    return res.json({ left: true, message: "You've left this delivery. You were not paid for it, and the seller has been told so they can sort it out." })
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ message: err.message })
+    console.error("riderLeave failed:", err.message)
+    return res.status(500).json({ message: "Couldn't leave this delivery. Please try again." })
+  } finally { await session.endSession() }
+}
+router.post("/deliveries/:deliveryId/rider-leave", resolveRiderDelivery, riderLeave)
 
 // Admin records a seller payout ONLY after independently confirming a real outgoing transfer.
 router.post("/:checkoutId/orders/:orderId/record-payout", requireAdminAuth, requirePermission("manage_payments"), async (req, res) => {
