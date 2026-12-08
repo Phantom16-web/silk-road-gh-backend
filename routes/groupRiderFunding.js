@@ -98,7 +98,8 @@ router.post("/:orderId/dispatch", protect, async (req, res) => {
         seller: order.seller, buyer: order.buyer || null, pickupLocation: funding.pickupLocation,
         dropLocation: funding.dropLocation, sellerContact, buyerContact,
         distanceKm: funding.distanceKm, deliveryFee: funding.quotedFee,
-        deliveryType: "rider", status: "pending", itemTitle: jobTitle, itemImage: jobImage }], { session })
+        deliveryType: "rider", status: "pending", itemTitle: jobTitle, itemImage: jobImage,
+        notes: order.extraInfo ? `Buyer note: ${String(order.extraInfo).slice(0, 500)}` : "" }], { session })
       const changed = await RiderFundingChoice.updateOne({ _id: funding._id, status: "reserved", deliveryId: null },
         { $set: { status: "dispatched", deliveryId: delivery._id } }, { session })
       if (changed.modifiedCount !== 1) throw conflict("Funding changed during dispatch.")
