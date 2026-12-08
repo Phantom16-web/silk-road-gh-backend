@@ -13,7 +13,7 @@ const TYPES = new Set(["product", "rent", "service"])
 // Never sent on public endpoints: a provider's contact details would let buyers bypass
 // the platform (and its commission), and the Cloudinary id is internal.
 const PRIVATE_FIELDS = "-contactMethod -contactDetail -contactNote -imagePublicId"
-const PUBLIC_SELLER_FIELDS = "name university"
+const PUBLIC_SELLER_FIELDS = "name university sellerRating sellerReviewCount"
 
 const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 const clampInt = (value, fallback, min, max) => {
