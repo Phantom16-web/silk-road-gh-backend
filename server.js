@@ -30,6 +30,7 @@ import rentalRoutes from "./routes/rentals.js"
 import checkoutGroupRoutes from "./routes/checkoutGroups.js"
 import checkoutPaymentRoutes from "./routes/checkoutPayments.js"
 import groupLifecycleRoutes from "./routes/groupLifecycle.js"
+import reviewRoutes from "./routes/reviews.js"
 import paymentRoutes from "./routes/payments.js"
 import adminRoutes from "./routes/admin.js"
 import adminAuthRoutes from "./routes/adminAuth.js"
@@ -177,6 +178,7 @@ app.use("/api/seller-notifications", sellerNotificationRoutes)
 app.use("/api/notifications", userNotificationRoutes)
 app.use("/api/rider-notifications", riderNotificationRoutes)
 app.use("/api/group-lifecycle", groupLifecycleRoutes)
+app.use("/api/reviews", reviewRoutes)
 app.use("/api/orders", async (req, res, next) => {
   const match = req.path.match(/^\/([0-9a-f]{24})\/cancel$/i)
   if (req.method !== "PUT" || !match) return next()
