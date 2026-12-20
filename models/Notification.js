@@ -13,6 +13,8 @@ const schema = new mongoose.Schema({
   data: { type: mongoose.Schema.Types.Mixed, default: {} },
   status: { type: String, enum: ["unread", "read"], default: "unread" },
   readAt: { type: Date, default: null },
+  // Soft dismissal is independent of read/unread status.
+  dismissedAt: { type: Date, default: null, index: true },
   dedupeKey: { type: String, default: undefined },
 }, { timestamps: true })
 
