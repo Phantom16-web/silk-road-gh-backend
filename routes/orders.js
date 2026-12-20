@@ -232,6 +232,14 @@ router.post("/", async (req, res) => {
       }
     }
 
+    // Match grouped product checkout: Paystack Testing Mode is a server-side
+    // simulation, not a real charge and not an Owner-reviewed payment.
+    const simulateRentalPayment =
+      listing.type === "rent" &&
+      environment === "testing" &&
+      selectedPaymentMethod === "paystack"
+    const simulatedAt = simulateRentalPayment ? new Date() : null
+
     const orderData = {
       environment,
       buyer: buyerId || null,
@@ -252,9 +260,11 @@ router.post("/", async (req, res) => {
       promoCode: promoCode || null,
       deliveryMethod: deliveryMethod || "pickup",
       paymentMethod: selectedPaymentMethod,
-      paymentStatus: "pending",
-      fulfillmentStatus: "pending_payment",
-      status: "Pending Confirmation",
+      paymentStatus: simulateRentalPayment ? "escrow_held" : "pending",
+      fulfillmentStatus: simulateRentalPayment ? "awaiting_delivery" : "pending_payment",
+      status: simulateRentalPayment ? "In Test Escrow" : "Pending Confirmation",
+      isSimulatedPayment: simulateRentalPayment,
+      ...(simulateRentalPayment ? { simulatedPaymentAt: simulatedAt, paymentVerifiedAt: null } : {}),
       rentalDays: listing.type === "rent" ? Number(rentalDays) : null,
     }
     let order;
@@ -293,9 +303,9 @@ router.post("/", async (req, res) => {
       location: location || null,
       landmark: landmark || null,
       paymentMethod: selectedPaymentMethod,
-      paymentStatus: "pending",
+      paymentStatus: order.paymentStatus,
       environment,
-      orderStatus: "Pending Confirmation",
+      orderStatus: order.status,
       deliveryMethod: deliveryMethod || "pickup",
       discount: requestedDiscount,
       promoCode: promoCode || null,
@@ -303,12 +313,13 @@ router.post("/", async (req, res) => {
 
     console.log(
       `Order ${order._id} created | amount ₵${finalPayableAmount} | ` +
-      `payment ${selectedPaymentMethod} | state pending`
+      `payment ${selectedPaymentMethod} | state ${order.paymentStatus}${order.isSimulatedPayment ? " (simulated)" : ""}`
     )
 
     return res.status(201).json({
       orderId: String(order._id),
-      paymentRequired: true,
+      paymentRequired: order.paymentStatus === "pending",
+      simulatedPayment: order.isSimulatedPayment === true,
       paymentStatus: order.paymentStatus,
       environment: order.environment,
       fulfillmentStatus: order.fulfillmentStatus,
@@ -320,6 +331,54 @@ router.post("/", async (req, res) => {
     return res.status(err.status || (err.code === 11000 ? 409 : 500)).json({
       message: err.status ? err.message : err.code === 11000 ? "Reservation conflict; retry safely." : "Unable to create order.",
     })
+  }
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AUTOMATIC TEST RENTAL SETTLEMENT
+// POST /api/orders/:id/simulate-test-rental
+// Buyer-triggered but strictly server-authorized: testing mode + own Paystack
+// rental order only. No provider call and no real Payment record are created.
+// ─────────────────────────────────────────────────────────────────────────────
+router.post("/:id/simulate-test-rental", protect, async (req, res) => {
+  try {
+    if (!isMongoId(req.params.id)) return res.status(400).json({ message: "Invalid rental order." })
+    const mode = await getEnvironmentMode()
+    if (mode !== "testing") return res.status(409).json({ message: "Automatic simulation is available only in Testing Mode." })
+
+    const filter = {
+      _id: req.params.id,
+      buyer: req.user.id,
+      type: "rent",
+      environment: "testing",
+      paymentMethod: "paystack",
+      paymentStatus: "pending",
+      isSimulatedPayment: { $ne: true },
+      cancelled: { $ne: true },
+    }
+    const now = new Date()
+    const updated = await Order.findOneAndUpdate(filter, {
+      $set: {
+        isSimulatedPayment: true,
+        simulatedPaymentAt: now,
+        paymentStatus: "escrow_held",
+        fulfillmentStatus: "awaiting_delivery",
+        status: "In Test Escrow",
+        paymentVerifiedAt: null,
+      },
+    }, { new: true })
+
+    if (updated) return res.json({ simulated: true, paymentStatus: updated.paymentStatus, order: updated })
+
+    const existing = await Order.findOne({ _id: req.params.id, buyer: req.user.id, type: "rent" })
+    if (!existing) return res.status(404).json({ message: "Rental order not found." })
+    if (existing.environment === "testing" && existing.paymentMethod === "paystack" && existing.paymentStatus === "escrow_held" && existing.isSimulatedPayment === true && !existing.cancelled) {
+      return res.json({ simulated: true, alreadySimulated: true, paymentStatus: existing.paymentStatus, order: existing })
+    }
+    return res.status(409).json({ message: "This rental order is not eligible for automatic test settlement." })
+  } catch (err) {
+    console.error("Automatic test rental settlement failed:", err)
+    return res.status(503).json({ message: "Could not complete the test payment simulation. Please retry shortly." })
   }
 })
 
