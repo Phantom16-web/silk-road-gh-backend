@@ -6,6 +6,7 @@ import express from "express"
 import jwt from "jsonwebtoken"
 
 import Order from "../models/Order.js"
+import RentalItemLock from "../models/RentalItemLock.js"
 import { getEnvironmentMode } from "../models/Environment.js"
 import Listing from "../models/Listing.js"
 import protect from "../middleware/auth.js"
