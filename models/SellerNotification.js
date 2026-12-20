@@ -10,6 +10,8 @@ const schema = new mongoose.Schema({
   deliveryMethod: { type: String, default: "pickup" },
   status: { type: String, enum: ["unread", "read"], default: "unread", index: true },
   readAt: { type: Date, default: null },
+  // Soft dismissal keeps the audit record while hiding it from the user's inbox.
+  dismissedAt: { type: Date, default: null, index: true },
 }, { timestamps: true })
 
 schema.index({ seller: 1, order: 1, type: 1 }, { unique: true })
