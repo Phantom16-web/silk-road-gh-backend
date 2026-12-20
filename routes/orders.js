@@ -8,6 +8,7 @@ import jwt from "jsonwebtoken"
 import Order from "../models/Order.js"
 import RentalItemLock from "../models/RentalItemLock.js"
 import { getEnvironmentMode } from "../models/Environment.js"
+import { getPaymentMode } from "../models/PaymentSettings.js"
 import Listing from "../models/Listing.js"
 import protect from "../middleware/auth.js"
 import {
@@ -140,18 +141,10 @@ router.post("/", async (req, res) => {
       promoCode,
       discount,
       deliveryMethod,
-      paymentMethod,
       rentalDays,
       reservationId,
     } = req.body
 
-    const selectedPaymentMethod = paymentMethod || "manual_momo"
-
-    if (!["manual_momo", "paystack"].includes(selectedPaymentMethod)) {
-      return res.status(400).json({
-        message: "Unsupported payment method.",
-      })
-    }
 
     if (!listingId || !isMongoId(listingId)) {
       return res.status(400).json({
@@ -228,6 +221,16 @@ router.post("/", async (req, res) => {
     // Assign the mode on the server; never trust a client-supplied environment.
     // A database lookup failure stops order creation rather than guessing.
     const environment = await getEnvironmentMode()
+    const ownerPaymentMode = await getPaymentMode()
+    const selectedPaymentMethod = ownerPaymentMode === "paystack" ? "paystack" : "manual_momo"
+
+    if (selectedPaymentMethod === "paystack") {
+      const key = process.env.PAYSTACK_SECRET_KEY || ""
+      const keyMatchesMode = environment === "testing" ? key.startsWith("sk_test_") : key.startsWith("sk_live_")
+      if (process.env.ENABLE_HYBRID_PAYSTACK !== "true" || !keyMatchesMode) {
+        return res.status(503).json({ message: "Paystack key environment does not match the marketplace environment. Ask the Owner to correct the payment configuration." })
+      }
+    }
 
     const orderData = {
       environment,
