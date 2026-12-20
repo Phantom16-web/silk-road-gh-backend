@@ -6,6 +6,7 @@ import Order from "../models/Order.js"
 import { requireLiveMode } from "../middleware/environment.js"
 import Payment from "../models/Payment.js"
 import { getPaystackReceiptEmail } from "../models/PaymentSettings.js"
+import { keyEnvironment } from "../services/paystackCheckoutCore.js"
 import User from "../models/User.js"
 
 import protect from "../middleware/auth.js"
@@ -24,6 +25,17 @@ import {
 const router = express.Router()
 
 const CURRENCY = "GHS"
+
+function assertLivePaystackKey() {
+  let environment
+  try { environment = keyEnvironment(process.env.PAYSTACK_SECRET_KEY || "") }
+  catch { environment = "unconfigured" }
+  if (environment !== "live") {
+    const error = new Error("The marketplace is in Live Mode, but the configured Paystack key is not a live key. No real payment was started.")
+    error.status = 503
+    throw error
+  }
+}
 
 const ACTIVE_PAYMENT_STATUSES = [
   "pending",
@@ -198,6 +210,10 @@ router.post("/manual/:orderId", protect, requireLiveMode, async (req, res) => {
       })
     }
 
+    if (order.paymentMethod !== "manual_momo") {
+      return res.status(409).json({ message: "The Owner has configured a different payment method for this order." })
+    }
+
     if (!isValidPaymentOrder(order)) {
       return res.status(400).json({
         message: "This order cannot accept another payment.",
@@ -333,6 +349,12 @@ router.post("/paystack/:orderId", protect, requireLiveMode, async (req, res) => 
         message: "You are not authorized to pay for this order.",
       })
     }
+
+    if (order.paymentMethod !== "paystack") {
+      return res.status(409).json({ message: "The Owner has configured a different payment method for this order." })
+    }
+
+    assertLivePaystackKey()
 
     if (!isValidPaymentOrder(order)) {
       return res.status(400).json({
@@ -505,6 +527,12 @@ router.post(
 
       }
 
+
+      if (order.paymentMethod !== "paystack") {
+        return res.status(409).json({ message: "The Owner has configured a different payment method for this order." })
+      }
+
+      assertLivePaystackKey()
 
       if (
         payment.status === "verified" &&
