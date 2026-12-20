@@ -1,3 +1,4 @@
+import legacyDeliveryOtpRoutes from "./routes/legacyDeliveryOtp.js"
 import serviceRequestRoutes from "./routes/serviceRequests.js"
 import authSafetyRoutes from "./routes/authSafety.js"
 import adminLegacySafety from "./routes/adminLegacySafety.js"
@@ -237,6 +238,7 @@ app.use("/api/settings", settingsRoutes)
 app.use("/api/commission", commissionRoutes)
 app.use("/api/promos", promoRoutes)
 app.use("/api/rider-auth", riderAuthRoutes)
+app.use("/api/deliveries", legacyDeliveryOtpRoutes)
 app.use("/api/deliveries", deliveryRoutes)
 app.get("/", (req, res) => res.json({ status: "ok", service: "Silk Road GH API", ts: Date.now() }))
 // Shows how the server sees YOUR request, to confirm the proxy setting is right (ip should be your own public IP).
