@@ -9,6 +9,7 @@ import RentalItemLock from "../models/RentalItemLock.js";
 import RentalReservation from "../models/RentalReservation.js";
 import { reclaimExpiredReservation } from "../services/rentalReservation.js";
 import { getEnvironmentMode } from "../models/Environment.js";
+import { notify } from "../services/notify.js";
 
 const router = express.Router();
 
@@ -133,11 +134,27 @@ router.post("/reservations/:id/cancel", async (req, res) => {
   return res.json({ cancelled: result.deletedCount === 1 });
 });
 
-async function transact(res, fn) {
+// Optional post-commit work runs only after MongoDB confirms the transaction committed.
+// Notification errors must never turn a successful rental activation into a failed response.
+async function transact(res, fn, afterCommit = null) {
   const session = await mongoose.startSession();
   try {
     let result;
     await session.withTransaction(async () => { result = await fn(session); });
+    if (afterCommit) {
+      try {
+        await afterCommit(result);
+      } catch (notificationError) {
+        console.error("Rental post-commit notification error:", notificationError);
+      }
+    }
+    // Internal post-commit metadata is for the notification callback only.
+    // Never expose owner IDs or notification bookkeeping in the API response.
+    if (result && typeof result === "object" && Object.prototype.hasOwnProperty.call(result, "notification")) {
+      const response = { ...result };
+      delete response.notification;
+      return res.json(response);
+    }
     return res.json(result);
   } catch (e) {
     console.error("Rental lifecycle error:", e);
@@ -150,6 +167,7 @@ async function transact(res, fn) {
 router.post("/orders/:orderId/activate", async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.orderId) || req.body?.acceptAccountability !== true)
     return res.status(400).json({ message: "Explicit acceptance of the rental accountability terms is required." });
+
   return transact(res, async session => {
     const order = await Order.findById(req.params.orderId).session(session);
     if (!order || order.type !== "rent" || String(order.buyer) !== req.user.id) throw err("Rental order not found.", 404);
@@ -164,10 +182,58 @@ router.post("/orders/:orderId/activate", async (req, res) => {
     const days = Number(order.rentalDays);
     if (!Number.isSafeInteger(days) || days < 1 || (listing.maxDays && days > listing.maxDays)) throw err("Invalid rental duration.");
     if (!Number.isFinite(Number(listing.dailyRate)) || cents(order.amount) !== cents(Number(listing.dailyRate) * days)) throw err("Rental amount differs from the listing; support review required.");
-    const [booking] = await RentalBooking.create([{ order: order._id, listing: listing._id, renter: order.buyer, owner: order.seller, rentalDays: days, rentalAmount: order.amount, accountabilityAccepted: true, accountabilityAcceptedAt: new Date(), history: [{ action: "accountability_accepted", actor: order.buyer }] }], { session });
+
+    const [booking] = await RentalBooking.create([{
+      order: order._id,
+      listing: listing._id,
+      renter: order.buyer,
+      owner: order.seller,
+      rentalDays: days,
+      rentalAmount: order.amount,
+      accountabilityAccepted: true,
+      accountabilityAcceptedAt: new Date(),
+      history: [{ action: "accountability_accepted", actor: order.buyer }],
+    }], { session });
+
     await RentalItemLock.create([{ listing: listing._id, booking: booking._id, order: order._id }], { session });
-    reservation.state = "activated"; await reservation.save({ session });
-    return { bookingId: String(booking._id), status: booking.status, message: "Rental accountability accepted. Awaiting item handover." };
+    reservation.state = "activated";
+    await reservation.save({ session });
+
+    return {
+      bookingId: String(booking._id),
+      status: booking.status,
+      message: "Rental accountability accepted. Awaiting item handover.",
+      notification: {
+        ownerId: String(order.seller),
+        renterName: String(order.payerName || "A renter"),
+        itemTitle: String(listing.title || "Your rental item"),
+        rentalDays: days,
+        orderId: String(order._id),
+        bookingId: String(booking._id),
+        environment: order.environment,
+      },
+    };
+  }, async result => {
+    const details = result?.notification;
+    if (!details?.ownerId || !details?.bookingId) return;
+
+    await notify(req.app, {
+      recipient: details.ownerId,
+      recipientModel: "User",
+      type: "rental_confirmed",
+      title: "Your item has been rented",
+      message: `${details.renterName} has rented ${details.itemTitle} for ${details.rentalDays} day(s). Payment is verified${details.environment === "testing" ? " (test payment; no real money moved)" : ""}. The rental is awaiting your handover.`,
+      order: details.orderId,
+      data: {
+        orderId: details.orderId,
+        bookingId: details.bookingId,
+        itemTitle: details.itemTitle,
+        rentalDays: details.rentalDays,
+        status: "awaiting_handover",
+        environment: details.environment,
+      },
+      dedupeKey: `rental_confirmed:${details.bookingId}`,
+    });
   });
 });
 
