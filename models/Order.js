@@ -238,6 +238,20 @@ const orderSchema = new mongoose.Schema(
       default: null,
     },
 
+    // Seller-side inbox cleanup only. This never deletes or changes the
+    // underlying payment, fulfilment, refund, or audit record.
+    sellerDismissedAt: {
+      type: Date,
+      default: null,
+      index: true,
+    },
+
+    sellerDismissedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+
     // ───────────────────────────────────────────────────────────────────────
     // DELIVERY / BUYER INFORMATION
     // ───────────────────────────────────────────────────────────────────────
