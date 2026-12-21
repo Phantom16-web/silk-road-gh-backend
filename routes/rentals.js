@@ -260,7 +260,11 @@ router.post("/:id/:action", async (req, res) => {
   return transact(res, async session => {
     const booking = await RentalBooking.findById(req.params.id).session(session);
     if (!booking) throw err("Rental not found.", 404);
-    const owner = String(booking.owner) === req.user.id, renter = String(booking.renter) === req.user.id;
+    // Normalize both sides: auth middleware may expose an ObjectId or a string.
+    // This keeps participant checks consistent with the viewerRole returned by /mine.
+    const viewerId = String(req.user.id || "");
+    const owner = String(booking.owner) === viewerId;
+    const renter = String(booking.renter) === viewerId;
     if (!owner && !renter) throw err("Not authorized.", 403);
     const order = await Order.findById(booking.order).session(session);
     if (!order || order.paymentStatus !== "escrow_held" || order.cancelled || order.environment !== await getEnvironmentMode()) throw err("Rental escrow is not eligible for this action.");
