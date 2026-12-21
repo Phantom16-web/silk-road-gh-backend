@@ -239,8 +239,17 @@ router.post("/orders/:orderId/activate", async (req, res) => {
 
 router.get("/mine", async (req, res) => {
   try {
-    const bookings = await RentalBooking.find({ $or: [{ renter: req.user.id }, { owner: req.user.id }] }).select("-history").sort({ createdAt: -1 }).limit(100).lean();
-    return res.json({ bookings });
+    const bookings = await RentalBooking.find({ $or: [{ renter: req.user.id }, { owner: req.user.id }] })
+      .select("-history")
+      .populate("listing", "title image dailyRate")
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+    const viewerId = String(req.user.id);
+    return res.json({ bookings: bookings.map(booking => ({
+      ...booking,
+      viewerRole: String(booking.owner) === viewerId ? "owner" : "renter",
+    })) });
   } catch { return res.status(500).json({ message: "Unable to load rentals." }); }
 });
 
