@@ -427,6 +427,68 @@ router.get("/selling", protect, async (req, res) => {
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
+// SELLER ABANDONED-ORDER CLEANUP
+// Soft-dismiss only. Financial and audit records are never hard-deleted.
+// Includes terminal failed/cancelled orders and unfinished TEST checkouts.
+// A pending checkout is eligible only while it is explicitly in the testing
+// environment, still pending_payment, and has no verified payment. Live
+// pending payments, active fulfilment, escrow, refunds, payouts and disputes
+// are protected. If a dismissed test checkout later verifies, its payment and
+// fulfilment state can advance normally and the active order can reappear.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const abandonedSellerOrderFilter = sellerId => ({
+  seller: sellerId,
+  sellerDismissedAt: null,
+  $or: [
+    {
+      paymentStatus: "failed",
+      fulfillmentStatus: { $nin: ["paid", "awaiting_delivery", "delivery_in_progress", "delivered_pending_otp", "completed", "disputed"] },
+    },
+    {
+      paymentStatus: "refunded",
+      $or: [{ cancelled: true }, { fulfillmentStatus: "cancelled" }],
+      fulfillmentStatus: { $nin: ["paid", "awaiting_delivery", "delivery_in_progress", "delivered_pending_otp", "completed", "disputed"] },
+    },
+    {
+      environment: "testing",
+      paymentStatus: "pending",
+      fulfillmentStatus: "pending_payment",
+      paymentVerifiedAt: null,
+      isSimulatedPayment: { $ne: true },
+      cancelled: { $ne: true },
+    },
+  ],
+})
+
+router.post("/:id/dismiss-abandoned", protect, async (req, res) => {
+  try {
+    if (!isMongoId(req.params.id)) return res.status(400).json({ message: "Invalid order." })
+    const order = await Order.findOne(abandonedSellerOrderFilter(req.user.id)).where("_id").equals(req.params.id)
+    if (!order) return res.status(409).json({ message: "This order is not eligible for seller cleanup. Live pending payments, active fulfilment, escrow, refunds in progress, payouts, and disputes are protected." })
+    order.sellerDismissedAt = new Date()
+    order.sellerDismissedBy = req.user.id
+    await order.save()
+    return res.json({ dismissed: true, orderId: String(order._id), message: "Order cleared from your workspace. The transaction record remains intact." })
+  } catch (err) {
+    console.error("Dismiss abandoned seller order error:", err)
+    return res.status(500).json({ message: "Unable to clear this order." })
+  }
+})
+
+router.post("/dismiss-abandoned", protect, async (req, res) => {
+  try {
+    const result = await Order.updateMany(abandonedSellerOrderFilter(req.user.id), {
+      $set: { sellerDismissedAt: new Date(), sellerDismissedBy: req.user.id },
+    })
+    return res.json({ dismissedCount: result.modifiedCount || 0, message: "Eligible abandoned orders cleared from your workspace. Financial records were preserved." })
+  } catch (err) {
+    console.error("Bulk dismiss abandoned seller orders error:", err)
+    return res.status(500).json({ message: "Unable to clear abandoned orders." })
+  }
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
 // GET ALL ORDERS
 // GET /api/orders/all
 // Admin only; requires view_orders permission.
