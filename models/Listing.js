@@ -9,8 +9,14 @@ const listingSchema = new mongoose.Schema({
   price: { type: Number },
   condition: { type: String },
   delivery: [{ type: String }],
+  // Legacy primary image fields remain for existing cards and old records.
   image: { type: String, required: true },
   imagePublicId: { type: String },
+  // New gallery supports up to five images. Existing records need no migration.
+  images: [{
+    url: { type: String, required: true },
+    publicId: { type: String },
+  }],
 
   // Rent specific
   dailyRate: { type: Number },
