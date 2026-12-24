@@ -7,6 +7,9 @@ const userSchema = new mongoose.Schema({
   password: { type: String, required: true },
   university: { type: String },
   phone: { type: String },
+  profileImage: { type: String, default: null },
+  profileImagePublicId: { type: String, default: null, select: false },
+  bio: { type: String, default: "", maxlength: 240 },
   role: { type: String, enum: ["user", "support", "admin", "superadmin", "owner"], default: "user" },
   status: { type: String, enum: ["Active", "Suspended"], default: "Active" },
   // Seller reputation from real (live) buyer reviews.
