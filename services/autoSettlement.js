@@ -37,6 +37,9 @@ export async function autoSettleOrder(orderId) {
 // Testing Mode: same end state as a real payout (order Settled, rider funding paid), nothing sent anywhere.
 async function simulateRelease(order) {
   if (order.isSimulatedPayment !== true) throw fail('Only simulated test orders can be auto-released in Testing Mode')
+  // Rentals require an actual confirmed return and released inventory lock,
+  // just like live payouts. Test settlement changes only the test ledger.
+  await assertRentalSettlementReady(order)
   const session = await mongoose.startSession()
   let released = false
   try {
@@ -130,7 +133,15 @@ export async function sweepSettlements() {
   if (sweeping) return
   sweeping = true
   try {
-    const waiting = await Order.find({ paymentStatus: 'release_pending', fulfillmentStatus: 'completed', paymentMethod: 'paystack', cancelled: { $ne: true } }).select('_id').sort({ completedAt: 1 }).limit(25).lean()
+    const waiting = await Order.find({
+      paymentStatus: 'release_pending',
+      fulfillmentStatus: 'completed',
+      cancelled: { $ne: true },
+      $or: [
+        { environment: 'testing', isSimulatedPayment: true },
+        { environment: 'live', paymentMethod: 'paystack' },
+      ],
+    }).select('_id').sort({ completedAt: 1 }).limit(25).lean()
     for (const o of waiting) await autoSettleOrder(o._id)
     if (executionEnabled()) {
       const stale = await PayoutIntent.find({ state: { $in: ['pending', 'needs_reconciliation'] }, updatedAt: { $lt: new Date(Date.now() - 3 * 60 * 1000) } }).select('reference').limit(20).lean()
