@@ -10,6 +10,7 @@ import RentalReservation from "../models/RentalReservation.js";
 import { reclaimExpiredReservation } from "../services/rentalReservation.js";
 import { getEnvironmentMode } from "../models/Environment.js";
 import { notify } from "../services/notify.js";
+import { autoSettleOrder } from "../services/autoSettlement.js";
 
 const router = express.Router();
 
@@ -257,6 +258,7 @@ router.post("/:id/:action", async (req, res) => {
   const action = req.params.action;
   if (!mongoose.isValidObjectId(req.params.id) || !["handover", "receive", "request-return", "confirm-return", "dispute"].includes(action)) return res.status(400).json({ message: "Invalid rental action." });
   if (action === "dispute" && (typeof req.body?.reason !== "string" || req.body.reason.trim().length < 10 || req.body.reason.length > 2000)) return res.status(400).json({ message: "Provide a dispute reason of 10–2000 characters." });
+  let settlementOrderId = null
   return transact(res, async session => {
     const booking = await RentalBooking.findById(req.params.id).session(session);
     if (!booking) throw err("Rental not found.", 404);
@@ -292,9 +294,22 @@ router.post("/:id/:action", async (req, res) => {
     if (action === "confirm-return") {
       const unlocked = await RentalItemLock.deleteOne({ listing: booking.listing, booking: booking._id }).session(session);
       if (unlocked.deletedCount !== 1) throw err("Rental lock missing. Contact support; return cannot be finalized.");
-      await RentalReservation.deleteOne({ order: order._id, state: "activated" }).session(session);
+      await RentalReservation.deleteOne({ order: order._id, state: "activated" }).session(session)
+      // Return confirmation completes fulfilment and queues settlement. It does not
+      // mark money released; the existing settlement engine performs that step.
+      order.fulfillmentStatus = "completed"
+      order.paymentStatus = "release_pending"
+      order.completedAt = new Date()
+      order.status = "Completed"
+      await order.save({ session })
+      settlementOrderId = String(order._id)
     }
-    return { bookingId: String(booking._id), status: booking.status, dueAt: booking.dueAt, message: action === "confirm-return" ? "Return recorded. Settlement remains subject to separate financial approval." : "Rental updated." };
+    return { bookingId: String(booking._id), status: booking.status, dueAt: booking.dueAt, message: action === "confirm-return" ? "Return confirmed. Settlement has been queued for the existing payment settlement process." : "Rental updated." };
+  }, async () => {
+    if (settlementOrderId) {
+      const result = await autoSettleOrder(settlementOrderId)
+      if (result?.status === "error") console.error("Rental settlement queued but immediate processing failed:", result.message)
+    }
   });
 });
 
