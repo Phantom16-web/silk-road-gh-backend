@@ -31,7 +31,7 @@ const destroyImage = async publicId => {
 // reviews, seller, universityKey, image ids) is decided by the server, never the client.
 const COMMON_FIELDS = ["type", "title", "desc", "category"]
 const TYPE_FIELDS = {
-  product: ["price", "condition", "delivery"],
+  product: ["price", "condition", "delivery", "stockQuantity"],
   rent: ["dailyRate", "maxDays", "condition", "accountability", "accountabilityPct"],
   service: ["price", "serviceDelivery", "liveSession", "contactMethod", "contactDetail", "contactNote"],
 }
@@ -54,6 +54,8 @@ function validateNewListing(data) {
   }
   if (data.type === "product") {
     if (!isPositiveNumber(clean.price)) return { error: "Price must be a positive number" }
+    if (clean.stockQuantity === undefined) clean.stockQuantity = 1
+    if (!Number.isInteger(clean.stockQuantity) || clean.stockQuantity < 1 || clean.stockQuantity > 100000) return { error: "Stock quantity must be a whole number from 1 to 100,000" }
     if (clean.delivery !== undefined) {
       const list = typeof clean.delivery === "string" ? [clean.delivery] : clean.delivery
       if (!Array.isArray(list) || list.length > 8 || list.some(d => typeof d !== "string" || !d.trim() || d.length > 40)) return { error: "Invalid delivery options" }
@@ -150,8 +152,12 @@ router.get("/:id", async (req, res) => {
 })
 
 // @route POST /api/listings — create listing (seller only)
-router.post("/", protect, upload.single("image"), async (req, res) => {
-  const reject = async (status, message) => { await destroyImage(req.file?.filename); return res.status(status).json({ message }) }
+router.post("/", protect, upload.array("images", 5), async (req, res) => {
+  const files = Array.isArray(req.files) ? req.files : []
+  const reject = async (status, message) => {
+    await Promise.all(files.map(file => destroyImage(file.filename)))
+    return res.status(status).json({ message })
+  }
   try {
     let data
     try { data = JSON.parse(req.body?.data) } catch { return reject(400, "Invalid listing data") }
@@ -192,7 +198,7 @@ router.put("/:id", protect, async (req, res) => {
 
     const allowed = ["title", "desc", "category"]
     if (listing.type === "rent") allowed.push("dailyRate", "maxDays")
-    if (listing.type === "product") allowed.push("price", "condition")
+    if (listing.type === "product") allowed.push("price", "condition", "stockQuantity")
     if (listing.type === "service") allowed.push("price", "contactDetail", "contactNote")
     const incoming = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {}
     const fields = Object.keys(incoming)
@@ -208,8 +214,8 @@ router.put("/:id", protect, async (req, res) => {
           return res.status(400).json({ message: key + " is required" })
         if (value.trim().length > maxLength[key]) return res.status(400).json({ message: key + " is too long" })
         listing[key] = value.trim()
-      } else if (["price", "dailyRate", "maxDays"].includes(key)) {
-        if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || (key === "maxDays" && (!Number.isInteger(value) || value > 365)))
+      } else if (["price", "dailyRate", "maxDays", "stockQuantity"].includes(key)) {
+        if (typeof value !== "number" || !Number.isFinite(value) || (value <= 0 && key !== "stockQuantity") || (key === "maxDays" && (!Number.isInteger(value) || value > 365)) || (key === "stockQuantity" && (!Number.isInteger(value) || value < 0 || value > 100000)))
           return res.status(400).json({ message: key + " must be a positive number" })
         listing[key] = value
       } else {
