@@ -12,8 +12,8 @@ const router = express.Router()
 const TYPES = new Set(["product", "rent", "service"])
 // Never sent on public endpoints: a provider's contact details would let buyers bypass
 // the platform (and its commission), and the Cloudinary id is internal.
-const PRIVATE_FIELDS = "-contactMethod -contactDetail -contactNote -imagePublicId"
-const PUBLIC_SELLER_FIELDS = "name university sellerRating sellerReviewCount"
+const PRIVATE_FIELDS = "-contactMethod -contactDetail -contactNote -imagePublicId -images.publicId"
+const PUBLIC_SELLER_FIELDS = "name university profileImage bio sellerRating sellerReviewCount"
 
 const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 const clampInt = (value, fallback, min, max) => {
@@ -157,21 +157,26 @@ router.post("/", protect, upload.single("image"), async (req, res) => {
     try { data = JSON.parse(req.body?.data) } catch { return reject(400, "Invalid listing data") }
     const { clean, error } = validateNewListing(data)
     if (error) return reject(400, error)
-    if (!req.file?.path) return reject(400, "A listing photo is required")
+    if (!files.length) return reject(400, "At least one listing photo is required")
+    if (files.length > 5) return reject(400, "A listing may contain up to five photos")
 
     const seller = await User.findById(req.user.id).select("university").lean()
     const listing = await Listing.create({
       ...clean,
       seller: req.user.id,
-      image: req.file.path,
-      imagePublicId: req.file.filename || "",
+      image: files[0].path,
+      imagePublicId: files[0].filename || "",
+      images: files.map(file => ({ url: file.path, publicId: file.filename || "" })),
       universityKey: universityKey(seller?.university),
     })
     const populated = await listing.populate("seller", PUBLIC_SELLER_FIELDS)
-    res.status(201).json(populated)
+    const response = populated.toObject()
+    delete response.imagePublicId
+    response.images = (response.images || []).map(({ url }) => ({ url }))
+    res.status(201).json(response)
   } catch (err) {
     console.error("Listing creation failed:", err)
-    await destroyImage(req.file?.filename)
+    await Promise.all(files.map(file => destroyImage(file.filename)))
     res.status(500).json({ message: "Could not create listing" })
   }
 })
@@ -230,9 +235,9 @@ router.delete("/:id", protect, async (req, res) => {
     if (!listing) return res.status(404).json({ message: "Listing not found" })
     if (listing.seller.toString() !== req.user.id)
       return res.status(403).json({ message: "Not authorized" })
-    const imagePublicId = listing.imagePublicId
+    const imageIds = [...new Set([listing.imagePublicId, ...(listing.images || []).map(item => item.publicId)].filter(Boolean))]
     await listing.deleteOne()
-    await destroyImage(imagePublicId) // free Cloudinary storage; failure never blocks the delete
+    await Promise.all(imageIds.map(destroyImage)) // cleanup never blocks the delete
     res.json({ message: "Listing removed" })
   } catch (err) {
     console.error("Listing delete failed:", err)
