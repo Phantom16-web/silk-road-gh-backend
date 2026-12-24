@@ -7,6 +7,7 @@ const listingSchema = new mongoose.Schema({
   desc: { type: String, required: true },
   category: { type: String, required: true },
   price: { type: Number },
+  stockQuantity: { type: Number, min: 0, max: 100000, default: 1 },
   condition: { type: String },
   delivery: [{ type: String }],
   // Legacy primary image fields remain for existing cards and old records.
