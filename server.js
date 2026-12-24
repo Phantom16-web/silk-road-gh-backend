@@ -1,5 +1,6 @@
 import legacyDeliveryOtpRoutes from "./routes/legacyDeliveryOtp.js"
 import serviceRequestRoutes from "./routes/serviceRequests.js"
+import generalRequestRoutes from "./routes/generalRequests.js"
 import authSafetyRoutes from "./routes/authSafety.js"
 import adminLegacySafety from "./routes/adminLegacySafety.js"
 import adminPermissionStudioRoutes from "./routes/adminPermissionStudio.js"
@@ -172,6 +173,7 @@ app.use("/api/listings", listingRoutes)
 app.use("/api/search", searchRoutes)
 app.use("/api/search-analytics", searchAnalyticsRoutes)
 app.use("/api/service-requests", serviceRequestRoutes)
+app.use("/api/general-requests", generalRequestRoutes)
 app.use("/api/orders/checkout", checkoutGroupRoutes)
 app.use("/api/checkout-payments", checkoutPaystackSafety)
 app.use("/api/checkout-payments", checkoutPaymentRoutes)
