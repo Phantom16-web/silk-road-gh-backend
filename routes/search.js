@@ -283,7 +283,7 @@ export function buildFilters({ type, category, minPrice, maxPrice, rentalDays, c
 const ITEM_PROJECTION = {
   title: 1, desc: 1, category: 1, type: 1, price: 1, dailyRate: 1, maxDays: 1, condition: 1, delivery: 1,
   image: 1, images: 1, stockQuantity: 1, rating: 1, reviews: 1, seller: 1, createdAt: 1, accountability: 1, accountabilityPct: 1,
-  serviceDelivery: 1, liveSession: 1, universityKey: 1,
+  serviceDelivery: 1, liveSession: 1, universityKey: 1, discoveryStats: 1,
 }
 const SORT_STAGES = {
   relevant: { relevance: -1, createdAt: -1, _id: 1 },
@@ -311,6 +311,16 @@ export function rankStages({ boost, sort, page, limit, filters }) {
       _descriptionCompleteness: { $min: [1, { $divide: [{ $strLenCP: { $ifNull: ['$desc', ''] } }, 300] }] },
       _imageCount: { $cond: [{ $isArray: '$images' }, { $size: '$images' }, { $cond: [{ $gt: [{ $strLenCP: { $ifNull: ['$image', ''] } }, 0] }, 1, 0] }] },
       _stockFactor: { $cond: [{ $eq: ['$type', 'product'] }, { $cond: [{ $gt: [{ $ifNull: ['$stockQuantity', 1] }, 0] }, 1.04, 0.82] }, 1] },
+      _impressions: { $max: [0, { $ifNull: ['$discoveryStats.impressions', 0] }] },
+      _detailViews: { $max: [0, { $ifNull: ['$discoveryStats.detailViews', 0] }] },
+      _saves: { $max: [0, { $ifNull: ['$discoveryStats.saves', 0] }] },
+      _carts: { $max: [0, { $ifNull: ['$discoveryStats.addToCart', 0] }] },
+    } },
+    { $addFields: {
+      _ctr: { $divide: [{ $add: ['$_detailViews', 2] }, { $add: ['$_impressions', 20] }] },
+      _saveRate: { $divide: [{ $add: ['$_saves', 1] }, { $add: ['$_detailViews', 10] }] },
+      _cartRate: { $divide: [{ $add: ['$_carts', 1] }, { $add: ['$_detailViews', 10] }] },
+      _exploration: { $min: [1.1, { $divide: [1.1, { $sqrt: { $add: ['$_impressions', 1] } }] }] },
     } },
     { $addFields: {
       _pAsc: { $ifNull: ['$_eff', 1e15] },
@@ -321,6 +331,15 @@ export function rankStages({ boost, sort, page, limit, filters }) {
         { $multiply: [
           { $add: [0.92, { $multiply: [0.08, '$_descriptionCompleteness'] }, { $cond: [{ $gte: ['$_imageCount', 2] }, 0.04, 0] }] },
           '$_stockFactor',
+        ] },
+        { $add: [
+          1,
+          { $min: [0.18, { $add: [
+            { $multiply: ['$_ctr', 0.08] },
+            { $multiply: ['$_saveRate', 0.05] },
+            { $multiply: ['$_cartRate', 0.08] },
+          ] }] },
+          { $multiply: ['$_exploration', 0.04] },
         ] },
         campusExpr,
       ] },
@@ -457,7 +476,14 @@ function inMemoryQualityScore(item) {
   const description = Math.min(1, String(item.desc || '').length / 300)
   const images = Array.isArray(item.images) && item.images.length >= 2 ? 1.04 : 1
   const stock = item.type === 'product' ? (Number(item.stockQuantity ?? 1) > 0 ? 1.04 : 0.82) : 1
-  return reputation * (0.92 + 0.08 * description) * images * stock
+  const stats = item.discoveryStats || {}
+  const impressions = Math.max(0, Number(stats.impressions) || 0)
+  const clicks = Math.max(0, Number(stats.detailViews) || 0)
+  const saves = Math.max(0, Number(stats.saves) || 0)
+  const carts = Math.max(0, Number(stats.addToCart) || 0)
+  const engagement = 1 + Math.min(0.18, ((clicks + 2) / (impressions + 20)) * 0.08 + ((saves + 1) / (clicks + 10)) * 0.05 + ((carts + 1) / (clicks + 10)) * 0.08)
+  const exploration = 1 + Math.min(0.044, (1.1 / Math.sqrt(impressions + 1)) * 0.04)
+  return reputation * (0.92 + 0.08 * description) * images * stock * engagement * exploration
 }
 
 async function runFuzzyMemory({ query, type, category, filters, sort, page, limit }) {
