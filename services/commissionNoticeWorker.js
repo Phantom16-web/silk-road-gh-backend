@@ -8,7 +8,14 @@ export async function processCommissionNotices() {
  busy = true
  try {
   const now = new Date()
-  const schedules = await CommissionSchedule.find({ $or: [{ status: 'scheduled', effectiveAt: { $gt: now } }, { status: 'cancelled' }] }).sort({ createdAt: 1 }).limit(20).lean()
+  const reminderCutoff = new Date(now.getTime() + 24 * 3600000)
+   const schedules = await CommissionSchedule.find({
+    $or: [
+     { status: 'scheduled', noticeStatus: { $ne: 'complete' } },
+     { status: 'scheduled', effectiveAt: { $gt: now, $lte: reminderCutoff } },
+     { status: 'cancelled' },
+    ],
+   }).sort({ createdAt: 1 }).limit(100).lean()
   const sellerIds = (await Listing.distinct('seller', { seller: { $ne: null } })).filter(Boolean)
   for (const schedule of schedules) {
    const needsAnnouncement = schedule.noticeStatus !== 'complete'
