@@ -6,6 +6,7 @@ import CommissionAudit from '../models/CommissionAudit.js'
 import { commissionAt, rateToBasisPoints, validateActivation } from '../services/commissionPolicy.js'
 import { requireAdminAuth, requireOwner, requireReAuth, logAction } from '../middleware/adminAuth.js'
 import protect from '../middleware/auth.js'
+import { processCommissionNotices } from '../services/commissionNoticeWorker.js'
 const router = express.Router()
 router.get('/current', async (_req, res) => {
  try { const c = await commissionAt(new Date()); res.json({ ratePercent: c.rateBasisPoints / 100, effectiveAt: c.effectiveAt, currency: 'GHS', timezone: 'Africa/Accra' }) }
@@ -34,7 +35,9 @@ router.post('/owner/schedule', requireAdminAuth, requireOwner, requireReAuth, as
    await CommissionAudit.create([{ schedule: scheduled._id, action: 'scheduled', actor: req.adminUser._id, actorEmail: req.adminUser.email, details: { oldRateBps: current.rateBasisPoints, newRateBps: bps, effectiveAt: at, reason: reason.trim() } }], { session })
   })
   await logAction(req, 'commission_scheduled', 'commission', String(scheduled._id), { ratePercent, effectiveAt: at.toISOString() })
-  return res.status(201).json({ scheduleId: scheduled.id, effectiveAt: scheduled.effectiveAt, ratePercent: bps / 100, noticeStatus: 'pending', message: 'Commission change scheduled. In-app seller notice delivery will be processed asynchronously.' })
+  // Deliver immediately; the periodic worker remains the retry safety net.
+  void processCommissionNotices()
+  return res.status(201).json({ scheduleId: scheduled.id, effectiveAt: scheduled.effectiveAt, ratePercent: bps / 100, noticeStatus: 'pending', message: 'Commission change scheduled. Seller announcement delivery has been queued immediately; the background worker will retry if needed.' })
  } catch (e) { return res.status(e.status || (e.code === 11000 ? 409 : 503)).json({ message: e.status || e.code === 11000 ? e.message : 'Unable to schedule commission change.' }) }
  finally { await session.endSession() }
 })
@@ -50,6 +53,8 @@ router.post('/owner/:id/cancel', requireAdminAuth, requireOwner, requireReAuth, 
    await CommissionAudit.create([{ schedule: cancelled._id, action: 'cancelled', actor: req.adminUser._id, actorEmail: req.adminUser.email, details: { effectiveAt: cancelled.effectiveAt, rateBasisPoints: cancelled.rateBasisPoints } }], { session })
   })
   await logAction(req, 'commission_cancelled', 'commission', String(cancelled._id), {})
+  // Generate cancellation notices immediately; the periodic worker retries if needed.
+  void processCommissionNotices()
   return res.json({ status: 'cancelled', scheduleId: cancelled.id, message: 'Scheduled change cancelled. Cancellation notices will be generated for affected sellers.' })
  } catch (e) { return res.status(e.status || 503).json({ message: e.status ? e.message : 'Unable to cancel schedule.' }) }
  finally { await session.endSession() }
