@@ -31,6 +31,107 @@ router.use(
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
+// ADMIN ALERTS
+// Derived from existing operational records; no separate notification collection
+// is introduced here, so alerts clear when the underlying issue is resolved.
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get(
+  "/alerts",
+  async (req, res) => {
+    try {
+      const admin = req.adminUser || {}
+      const elevated = ["owner", "super_admin"].includes(admin.tier)
+      const permissions = new Set(Array.isArray(admin.permissions) ? admin.permissions : [])
+      const can = (...names) => elevated || names.some(name => permissions.has(name))
+      const realOrderFilter = { environment: { $ne: "testing" }, isSimulatedPayment: { $ne: true } }
+      const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000)
+      const sinceHour = new Date(Date.now() - 60 * 60 * 1000)
+      const jobs = {
+        refunds: can("view_orders", "view_payments", "manage_orders", "manage_refunds")
+          ? Order.find({ ...realOrderFilter, paymentStatus: "refund_pending" }).sort({ updatedAt: -1, createdAt: -1 }).limit(8).select("localOrderId amount createdAt updatedAt paymentStatus").lean()
+          : Promise.resolve([]),
+        releases: can("view_orders", "view_payments", "manage_orders", "manage_payments")
+          ? Order.find({ ...realOrderFilter, paymentStatus: "release_pending" }).sort({ updatedAt: -1, createdAt: -1 }).limit(8).select("localOrderId amount createdAt updatedAt paymentStatus").lean()
+          : Promise.resolve([]),
+        failed: can("view_orders", "view_payments", "manage_orders", "manage_payments")
+          ? Order.countDocuments({ ...realOrderFilter, paymentStatus: "failed", createdAt: { $gte: since24h } })
+          : Promise.resolve(0),
+        riders: can("view_riders", "manage_riders")
+          ? Rider.find({ $or: [{ isApproved: false }, { photoReviewStatus: { $nin: ["approved", "rejected"] } }] }).sort({ createdAt: -1 }).limit(30).select("name photoReviewStatus isApproved createdAt isTestRider").lean()
+          : Promise.resolve([]),
+        listings: can("view_listings", "manage_listings", "flag_content")
+          ? Listing.find({ status: "Flagged" }).sort({ updatedAt: -1 }).limit(8).select("title category status updatedAt createdAt").lean()
+          : Promise.resolve([]),
+        suspicious: can("view_activity_logs")
+          ? Order.aggregate([
+              { $match: { ...realOrderFilter, createdAt: { $gte: sinceHour }, payerPhone: { $nin: [null, ""] } } },
+              { $group: { _id: "$payerPhone", count: { $sum: 1 } } },
+              { $match: { count: { $gte: 3 } } },
+              { $sort: { count: -1 } },
+              { $limit: 5 },
+            ])
+          : Promise.resolve([]),
+        admins: elevated
+          ? Admin.find().select("name email role auditLog").sort({ createdAt: -1 }).lean()
+          : Promise.resolve([]),
+      }
+      const [refunds, releases, failedCount, riders, listings, suspicious, admins] = await Promise.all(Object.values(jobs))
+      const alerts = []
+      const add = (id, severity, type, title, detail, at, tab, source) => alerts.push({ id, severity, type, title, detail, at: at || new Date(), tab, source })
+      refunds.forEach(order => add(
+        `refund:${order._id}`, "critical", "financial", "Refund awaiting action",
+        `${order.localOrderId || "Order"} · GH₵${Number(order.amount || 0).toLocaleString()} remains in the refund queue.`,
+        order.updatedAt || order.createdAt, "orders", "Payments"
+      ))
+      releases.forEach(order => add(
+        `release:${order._id}`, "warning", "financial", "Settlement awaiting release",
+        `${order.localOrderId || "Order"} · GH₵${Number(order.amount || 0).toLocaleString()} is awaiting the authorised release step.`,
+        order.updatedAt || order.createdAt, "orders", "Settlements"
+      ))
+      if (failedCount > 0) add(
+        `failed-payments:24h:${failedCount}`, "warning", "payments", "Failed payment attempts",
+        `${failedCount} real payment attempt${failedCount === 1 ? "" : "s"} failed in the last 24 hours. Review for recurring issues; some may be abandoned checkouts.`,
+        new Date(), "orders", "Payments"
+      )
+      riders.filter(r => r.photoReviewStatus !== "rejected" && !r.isTestRider).forEach(rider => add(
+        `rider-review:${rider._id}`, "warning", "people", "Rider review pending",
+        `${rider.name || "A rider"} still needs identity/approval review.`,
+        rider.createdAt, "riders", "Rider operations"
+      ))
+      listings.forEach(listing => add(
+        `listing-flag:${listing._id}`, "warning", "marketplace", "Flagged listing",
+        `${listing.title || "A listing"}${listing.category ? ` · ${listing.category}` : ""} is flagged for moderation.`,
+        listing.updatedAt || listing.createdAt, "listings", "Marketplace moderation"
+      ))
+      suspicious.forEach((entry, index) => add(
+        `security-pattern:${index}:${entry.count}`, "critical", "security", "Repeated checkout activity detected",
+        `${entry.count} real order attempts from the same payer contact within one hour. Review the pattern; this is a signal, not proof of abuse.`,
+        new Date(), "security", "Security monitoring"
+      ))
+      const activity = []
+      if (elevated) {
+        admins.forEach(record => {
+          const entries = Array.isArray(record.auditLog) ? record.auditLog : []
+          entries.forEach(entry => activity.push({
+            id: entry._id?.toString?.() || `${record._id}:${entry.at}:${entry.action}`,
+            title: String(entry.action || "Administrative action").replace(/_/g, " "),
+            detail: `${record.name || record.email || "Administrator"} · ${entry.entity || "record"}${entry.ip ? ` · ${entry.ip}` : ""}`,
+            at: entry.at,
+          }))
+        })
+      }
+      activity.sort((a, b) => new Date(b.at || 0) - new Date(a.at || 0))
+      alerts.sort((a, b) => new Date(b.at || 0) - new Date(a.at || 0))
+      res.json({ alerts: alerts.slice(0, 40), activity: activity.slice(0, 12), generatedAt: new Date().toISOString() })
+    } catch (err) {
+      console.error("Admin alerts error:", err)
+      res.status(500).json({ message: err.message || "Unable to load admin alerts." })
+    }
+  }
+)
+
+// ─────────────────────────────────────────────────────────────────────────────
 // DASHBOARD
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -46,6 +147,7 @@ router.get(
         completedOrders,
         escrowOrders,
         pendingOrders,
+        failedOrders,
         releasePendingOrders,
         refundPendingOrders,
         totalDeliveries,
@@ -56,7 +158,7 @@ router.get(
 
           Listing.countDocuments(),
 
-          Order.countDocuments({ environment: { $ne: "testing" } }),
+          Order.countDocuments({ environment: { $ne: "testing" }, isSimulatedPayment: { $ne: true } }),
 
           Rider.countDocuments(),
 
@@ -76,12 +178,14 @@ router.get(
 
           Order.countDocuments({
             environment: { $ne: "testing" },
-              paymentStatus: {
-              $in: [
-                "pending",
-                "failed",
-              ],
-            },
+            isSimulatedPayment: { $ne: true },
+            paymentStatus: "pending",
+          }),
+
+          Order.countDocuments({
+            environment: { $ne: "testing" },
+            isSimulatedPayment: { $ne: true },
+            paymentStatus: "failed",
           }),
 
           Order.countDocuments({
@@ -276,6 +380,8 @@ router.get(
 
         pendingOrders,
 
+        failedOrders,
+
         releasePendingOrders,
 
         refundPendingOrders,
@@ -313,32 +419,68 @@ router.get(
   async (req, res) => {
     try {
       const DAY = 86400000
-      const since = new Date(); since.setHours(0, 0, 0, 0); since.setTime(since.getTime() - 13 * DAY)
+      const since = new Date()
+      since.setHours(0, 0, 0, 0)
+      since.setTime(since.getTime() - 13 * DAY)
       const day = field => ({ $dateToString: { format: "%Y-%m-%d", date: field } })
-      const live = { createdAt: { $gte: since }, cancelled: { $ne: true } }
+      const realOrders = {
+        createdAt: { $gte: since },
+        cancelled: { $ne: true },
+        environment: { $ne: "testing" },
+        isSimulatedPayment: { $ne: true },
+      }
+      const paidStatuses = ["escrow_held", "release_pending", "released", "refund_pending", "refunded"]
+      const allRealOrders = {
+        cancelled: { $ne: true },
+        environment: { $ne: "testing" },
+        isSimulatedPayment: { $ne: true },
+      }
       const [orderDays, signupDays, categories, topSellers, recentOrders, recentUsers, mix] = await Promise.all([
-        Order.aggregate([{ $match: live }, { $group: { _id: day("$createdAt"), orders: { $sum: 1 }, volume: { $sum: "$amount" } } }]),
-        User.aggregate([{ $match: { createdAt: { $gte: since } } }, { $group: { _id: day("$createdAt"), signups: { $sum: 1 } } }]),
-        Listing.aggregate([{ $group: { _id: "$category", count: { $sum: 1 } } }, { $sort: { count: -1 } }, { $limit: 6 }]),
         Order.aggregate([
-          { $match: { paymentStatus: { $in: ["escrow_held", "release_pending", "released"] } } },
+          { $match: realOrders },
+          { $group: {
+            _id: day("$createdAt"),
+            orders: { $sum: 1 },
+            volume: { $sum: { $cond: [{ $in: ["$paymentStatus", paidStatuses] }, { $ifNull: ["$amount", 0] }, 0] } },
+          } },
+        ]),
+        User.aggregate([{ $match: { createdAt: { $gte: since } } }, { $group: { _id: day("$createdAt"), signups: { $sum: 1 } } }]),
+        Listing.aggregate([
+          { $match: { status: { $ne: "Flagged" } } },
+          { $group: { _id: "$category", count: { $sum: 1 } } },
+          { $sort: { count: -1 } },
+          { $limit: 6 },
+        ]),
+        Order.aggregate([
+          { $match: { ...allRealOrders, paymentStatus: { $in: paidStatuses } } },
           { $group: { _id: "$seller", volume: { $sum: "$amount" }, orders: { $sum: 1 } } },
-          { $sort: { volume: -1 } }, { $limit: 5 },
+          { $sort: { volume: -1 } },
+          { $limit: 5 },
           { $lookup: { from: "users", localField: "_id", foreignField: "_id", as: "u" } },
           { $project: { name: { $arrayElemAt: ["$u.name", 0] }, volume: 1, orders: 1 } },
         ]),
-        Order.find().sort({ createdAt: -1 }).limit(8).populate("listing", "title").select("amount paymentStatus createdAt payerName listing environment").lean(),
+        Order.find(allRealOrders).sort({ createdAt: -1 }).limit(8).populate("listing", "title").select("amount paymentStatus createdAt payerName listing environment").lean(),
         User.find().sort({ createdAt: -1 }).limit(5).select("name university createdAt").lean(),
-        Order.aggregate([{ $group: { _id: "$paymentStatus", count: { $sum: 1 } } }]),
+        Order.aggregate([
+          { $match: allRealOrders },
+          { $group: { _id: "$paymentStatus", count: { $sum: 1 } } },
+        ]),
       ])
-      const ordersByDay = new Map(orderDays.map(d => [d._id, d])), signupsByDay = new Map(signupDays.map(d => [d._id, d.signups]))
+      const ordersByDay = new Map(orderDays.map(d => [d._id, d]))
+      const signupsByDay = new Map(signupDays.map(d => [d._id, d.signups]))
       const days = Array.from({ length: 14 }, (_, i) => {
-        const d = new Date(since.getTime() + i * DAY), key = d.toISOString().slice(0, 10)
+        const d = new Date(since.getTime() + i * DAY)
+        const key = d.toISOString().slice(0, 10)
         const o = ordersByDay.get(key)
         return { date: key, orders: o?.orders || 0, volume: o?.volume || 0, signups: signupsByDay.get(key) || 0 }
       })
       const recent = [
-        ...recentOrders.map(o => ({ type: "order", title: `${o.payerName || "A buyer"} ordered ${o.listing?.title || "an item"}`, detail: `GH\u20B5${Number(o.amount || 0).toLocaleString()} \u00B7 ${o.paymentStatus}${o.environment === "testing" ? " \u00B7 test" : ""}`, at: o.createdAt })),
+        ...recentOrders.map(o => ({
+          type: "order",
+          title: `${o.payerName || "A buyer"} ordered ${o.listing?.title || "an item"}`,
+          detail: `GH₵${Number(o.amount || 0).toLocaleString()} · ${o.paymentStatus}`,
+          at: o.createdAt,
+        })),
         ...recentUsers.map(u => ({ type: "signup", title: `${u.name} joined`, detail: u.university || "", at: u.createdAt })),
       ].sort((a, b) => new Date(b.at) - new Date(a.at)).slice(0, 10)
       res.json({
@@ -347,6 +489,11 @@ router.get(
         topSellers: topSellers.filter(s => s.name).map(s => ({ name: s.name, volume: s.volume, orders: s.orders })),
         mix: Object.fromEntries(mix.map(m => [m._id || "unknown", m.count])),
         recent,
+        definitions: {
+          orders: "Real, non-cancelled orders created in the period; includes unpaid attempts.",
+          volume: "Value of real orders in escrow, pending release, released or awaiting refund; excludes failed and unpaid orders.",
+          topSellers: "All-time paid/held real order volume; excludes testing and simulated payments.",
+        },
       })
     } catch (err) {
       console.error("Admin trends error:", err)
