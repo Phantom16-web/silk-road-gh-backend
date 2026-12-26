@@ -10,6 +10,9 @@ import { universityKey } from "../utils/university.js"
 const router = express.Router()
 
 const TYPES = new Set(["product", "rent", "service"])
+const recentDiscoveryEvents = new Map()
+const eventWindowMs = { impression: 30 * 60 * 1000, detail: 5 * 60 * 1000, save: 2 * 60 * 1000, cart: 2 * 60 * 1000 }
+
 // Never sent on public endpoints: a provider's contact details would let buyers bypass
 // the platform (and its commission), and the Cloudinary id is internal.
 const PRIVATE_FIELDS = "-contactMethod -contactDetail -contactNote -imagePublicId -images.publicId"
@@ -109,13 +112,67 @@ router.get("/", async (req, res) => {
     }
     const page = clampInt(req.query.page, 1, 1, 1000)
     const limit = clampInt(req.query.limit, 16, 1, 100)
-    const listings = await Listing.find(filter)
+    const discovery = req.query.sort !== "newest" && !seller
+    // Fetch a bounded candidate pool, rank in application memory, and paginate after
+    // ranking. This avoids a costly transaction-history aggregation on every browse.
+    const candidates = await Listing.find(filter)
       .select(PRIVATE_FIELDS)
       .populate("seller", PUBLIC_SELLER_FIELDS)
-      .sort({ createdAt: -1, _id: 1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
+      .limit(discovery ? 500 : Math.min(500, page * limit))
       .lean()
+
+    const bayes = (rating, reviews) => ((Math.max(0, Number(rating) || 0) * Math.max(0, Number(reviews) || 0)) + 10.5) / (Math.max(0, Number(reviews) || 0) + 3)
+    const scoreListing = item => {
+      const stats = item.discoveryStats || {}
+      const impressions = Math.max(0, Number(stats.impressions) || 0)
+      const clicks = Math.max(0, Number(stats.detailViews) || 0)
+      const saves = Math.max(0, Number(stats.saves) || 0)
+      const carts = Math.max(0, Number(stats.addToCart) || 0)
+      const ctr = (clicks + 2) / (impressions + 20)
+      const saveRate = (saves + 1) / (clicks + 10)
+      const cartRate = (carts + 1) / (clicks + 10)
+      const listingRep = bayes(item.rating, item.reviews)
+      const sellerRep = bayes(item.seller?.sellerRating, item.seller?.sellerReviewCount)
+      const desc = Math.min(1, String(item.desc || "").trim().length / 300)
+      const images = Array.isArray(item.images) ? item.images.length : (item.image ? 1 : 0)
+      const imageQuality = Math.min(1, images / 3)
+      const stock = item.type === "product" ? (Number(item.stockQuantity ?? 1) > 0 ? 1 : 0.15) : 1
+      const quality = (desc * 1.6) + (imageQuality * 1.2) + (Math.max(0, listingRep - 2.5) * 0.65) + (Math.max(0, sellerRep - 2.5) * 0.8)
+      const engagement = Math.min(2.4, ctr * 3 + saveRate * 2 + cartRate * 3)
+      // Exposure correction is based on impressions, not publication date. It gives
+      // unseen listings a small test opportunity without automatically boosting newness.
+      const exploration = Math.min(1.1, 1.1 / Math.sqrt(impressions + 1))
+      const popularity = Math.min(1.2, Math.log1p(clicks + saves * 2 + carts * 3) * 0.18)
+      return (quality + engagement + popularity + exploration) * stock
+    }
+
+    let ranked = candidates.map(item => ({ ...item, _discoveryScore: scoreListing(item) }))
+    if (discovery) {
+      ranked.sort((a, b) => b._discoveryScore - a._discoveryScore || String(a._id).localeCompare(String(b._id)))
+      // Avoid a single seller filling the first page when there are alternatives.
+      const reordered = []
+      // Apply seller diversity within each page-sized window, not across the
+      // entire catalogue. Strong sellers can still rank repeatedly over time.
+      for (let offset = 0; offset < ranked.length; offset += limit) {
+        const remaining = ranked.slice(offset, offset + limit)
+        const pageRows = []
+        const counts = new Map()
+        while (remaining.length) {
+          let index = remaining.findIndex(item => (counts.get(String(item.seller?._id || item.seller)) || 0) < 2)
+          if (index < 0) index = 0
+          const [item] = remaining.splice(index, 1)
+          const sellerId = String(item.seller?._id || item.seller || "unknown")
+          counts.set(sellerId, (counts.get(sellerId) || 0) + 1)
+          pageRows.push(item)
+        }
+        reordered.push(...pageRows)
+      }
+      ranked = reordered
+    } else {
+      ranked.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
+    }
+    const listings = ranked.slice((page - 1) * limit, page * limit).map(({ _discoveryScore, ...item }) => item)
+    res.set("X-Discovery-Engine", discovery ? "quality-engagement-v1" : "newest")
     res.json(listings)
   } catch (err) {
     console.error("Listings fetch failed:", err)
@@ -131,6 +188,43 @@ router.get("/my", protect, async (req, res) => {
   } catch (err) {
     console.error("My listings fetch failed:", err)
     res.status(500).json({ message: "Could not load your listings" })
+  }
+})
+
+// @route POST /api/listings/:id/engagement — bounded, allow-listed discovery signals.
+router.post("/:id/engagement", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(204).end()
+    const event = String(req.body?.event || "")
+    const fieldByEvent = {
+      impression: "discoveryStats.impressions",
+      detail: "discoveryStats.detailViews",
+      save: "discoveryStats.saves",
+      cart: "discoveryStats.addToCart",
+    }
+    const field = fieldByEvent[event]
+    if (!field) return res.status(400).json({ message: "Unsupported engagement event" })
+    const sessionId = typeof req.body?.sessionId === "string" && /^[A-Za-z0-9-]{16,80}$/.test(req.body.sessionId)
+      ? req.body.sessionId
+      : String(req.ip || "unknown")
+    const dedupeKey = `${sessionId}:${req.params.id}:${event}`
+    const now = Date.now()
+    const previous = recentDiscoveryEvents.get(dedupeKey) || 0
+    if (now - previous < eventWindowMs[event]) return res.status(204).end()
+    recentDiscoveryEvents.set(dedupeKey, now)
+    if (recentDiscoveryEvents.size > 20000) {
+      for (const [key, at] of recentDiscoveryEvents) if (now - at > 60 * 60 * 1000) recentDiscoveryEvents.delete(key)
+      if (recentDiscoveryEvents.size > 20000) recentDiscoveryEvents.delete(recentDiscoveryEvents.keys().next().value)
+    }
+    // Only active listings receive signals. A buyer cannot set arbitrary counters or fields.
+    await Listing.updateOne(
+      { _id: req.params.id, status: "Active" },
+      { $inc: { [field]: 1 }, $set: { "discoveryStats.updatedAt": new Date() } }
+    )
+    res.status(204).end()
+  } catch (err) {
+    console.error("Discovery event failed:", err?.message || err)
+    res.status(204).end() // analytics must never interrupt shopping
   }
 })
 
