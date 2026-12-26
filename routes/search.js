@@ -35,7 +35,7 @@ const MAX_CANDIDATES = 1000
 const ATLAS_TIMEOUT_MS = 4000
 const types = new Set(['product', 'rent', 'service'])
 const SORTS = new Set(['relevant', 'newest', 'price_asc', 'price_desc', 'rating'])
-const CACHE_TTL_MS = 20 * 1000
+const CACHE_TTL_MS = 5 * 1000
 const CACHE_MAX = 300
 
 // Acronyms that are safe to detect inside a free-text query. Ambiguous ones are
@@ -282,7 +282,7 @@ export function buildFilters({ type, category, minPrice, maxPrice, rentalDays, c
 // ---------------------------------------------------------------- ranking + paging (shared by both MongoDB engines)
 const ITEM_PROJECTION = {
   title: 1, desc: 1, category: 1, type: 1, price: 1, dailyRate: 1, maxDays: 1, condition: 1, delivery: 1,
-  image: 1, rating: 1, reviews: 1, seller: 1, createdAt: 1, accountability: 1, accountabilityPct: 1,
+  image: 1, images: 1, stockQuantity: 1, rating: 1, reviews: 1, seller: 1, createdAt: 1, accountability: 1, accountabilityPct: 1,
   serviceDelivery: 1, liveSession: 1, universityKey: 1,
 }
 const SORT_STAGES = {
@@ -294,9 +294,9 @@ const SORT_STAGES = {
 }
 
 // Input docs carry a numeric "_text" (Lucene score or regex score). Final relevance =
-// text score x quality x freshness x campus. Multipliers keep text relevance dominant:
-// rating (Bayesian, so unrated listings are neutral) 0.8-1.2, freshness up to +15%,
-// campus +25% (user's own campus) or +60% (campus named in the query).
+// text match x seller/listing reputation x listing completeness/availability x campus.
+// There is deliberately NO freshness bonus: a new listing does not outrank a better
+// matching, better-maintained listing merely because it was just published.
 export function rankStages({ boost, sort, page, limit, filters }) {
   const campusExpr = boost?.key
     ? { $cond: [{ $or: [{ $eq: ['$universityKey', boost.key] }, { $in: ['$seller', boost.ids || []] }] }, boost.factor, 1] }
@@ -308,7 +308,9 @@ export function rankStages({ boost, sort, page, limit, filters }) {
         { $add: [{ $multiply: [{ $ifNull: ['$rating', 0] }, { $ifNull: ['$reviews', 0] }] }, 3 * 3.5] },
         { $add: [{ $ifNull: ['$reviews', 0] }, 3] },
       ] },
-      _age: { $max: [0, { $dateDiff: { startDate: { $ifNull: ['$createdAt', '$$NOW'] }, endDate: '$$NOW', unit: 'day' } }] },
+      _descriptionCompleteness: { $min: [1, { $divide: [{ $strLenCP: { $ifNull: ['$desc', ''] } }, 300] }] },
+      _imageCount: { $cond: [{ $isArray: '$images' }, { $size: '$images' }, { $cond: [{ $gt: [{ $strLenCP: { $ifNull: ['$image', ''] } }, 0] }, 1, 0] }] },
+      _stockFactor: { $cond: [{ $eq: ['$type', 'product'] }, { $cond: [{ $gt: [{ $ifNull: ['$stockQuantity', 1] }, 0] }, 1.04, 0.82] }, 1] },
     } },
     { $addFields: {
       _pAsc: { $ifNull: ['$_eff', 1e15] },
@@ -316,7 +318,10 @@ export function rankStages({ boost, sort, page, limit, filters }) {
       relevance: { $multiply: [
         { $max: [0.0001, { $ifNull: ['$_text', 1] }] },
         { $min: [1.2, { $max: [0.8, { $add: [1, { $multiply: [0.1, { $subtract: ['$_bayes', 3.5] }] }] }] }] },
-        { $add: [1, { $multiply: [0.15, { $exp: { $multiply: [-1 / 21, '$_age'] } }] }] },
+        { $multiply: [
+          { $add: [0.92, { $multiply: [0.08, '$_descriptionCompleteness'] }, { $cond: [{ $gte: ['$_imageCount', 2] }, 0.04, 0] }] },
+          '$_stockFactor',
+        ] },
         campusExpr,
       ] },
     } },
@@ -444,11 +449,22 @@ const memorySorters = {
   price_desc: (a, b) => (b.type === 'rent' ? b.dailyRate : b.price) - (a.type === 'rent' ? a.dailyRate : a.price),
   rating: (a, b) => (b.rating || 0) - (a.rating || 0),
 }
+function inMemoryQualityScore(item) {
+  const rating = Math.max(0, Math.min(5, Number(item.rating) || 0))
+  const reviews = Math.max(0, Number(item.reviews) || 0)
+  const bayes = ((rating * reviews) + (3 * 3.5)) / (reviews + 3)
+  const reputation = Math.min(1.2, Math.max(0.8, 1 + 0.1 * (bayes - 3.5)))
+  const description = Math.min(1, String(item.desc || '').length / 300)
+  const images = Array.isArray(item.images) && item.images.length >= 2 ? 1.04 : 1
+  const stock = item.type === 'product' ? (Number(item.stockQuantity ?? 1) > 0 ? 1.04 : 0.82) : 1
+  return reputation * (0.92 + 0.08 * description) * images * stock
+}
+
 async function runFuzzyMemory({ query, type, category, filters, sort, page, limit }) {
   const candidates = await Listing.find(filters.base)
     .select(Object.keys(ITEM_PROJECTION).join(' '))
     .sort({ createdAt: -1, _id: 1 }).limit(600).lean()
-  const ranked = candidates.map(item => ({ ...item, relevance: fuzzyScore(query, item) })).filter(item => item.relevance > 0)
+  const ranked = candidates.map(item => ({ ...item, relevance: fuzzyScore(query, item) * inMemoryQualityScore(item) })).filter(item => item.relevance > 0)
   const countBy = (rows, key) => [...rows.reduce((m, r) => m.set(r[key], (m.get(r[key]) || 0) + 1), new Map())].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count)
   const eligible = ranked.filter(r => (!type || r.type === type) && (!category || r.category === category))
   eligible.sort(memorySorters[sort] || memorySorters.relevant)
