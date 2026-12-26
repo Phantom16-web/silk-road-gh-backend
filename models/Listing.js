@@ -36,6 +36,16 @@ const listingSchema = new mongoose.Schema({
   rating: { type: Number, default: 0 },
   reviews: { type: Number, default: 0 },
 
+  // Lightweight aggregate discovery signals. These are server-maintained only;
+  // clients can submit events but cannot write counters directly.
+  discoveryStats: {
+    impressions: { type: Number, default: 0, min: 0 },
+    detailViews: { type: Number, default: 0, min: 0 },
+    saves: { type: Number, default: 0, min: 0 },
+    addToCart: { type: Number, default: 0, min: 0 },
+    updatedAt: { type: Date, default: null },
+  },
+
   // Search: normalized campus key of the seller (e.g. "ucc"), copied from the
   // seller's university when the listing is created and re-synced at startup.
   // Lets search filter and boost by campus without a $lookup on every query.
@@ -48,6 +58,8 @@ listingSchema.index({ status: 1, type: 1, createdAt: -1 });
 listingSchema.index({ status: 1, type: 1, category: 1, createdAt: -1 });
 listingSchema.index({ status: 1, type: 1, price: 1 });
 listingSchema.index({ status: 1, type: 1, dailyRate: 1 });
+
+listingSchema.index({ status: 1, type: 1, 'discoveryStats.impressions': 1 });
 
 // Search Phase 4: campus filter used by the regex fallback path.
 listingSchema.index({ status: 1, universityKey: 1, createdAt: -1 });
