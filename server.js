@@ -35,6 +35,7 @@ import groupLifecycleRoutes from "./routes/groupLifecycle.js"
 import reviewRoutes from "./routes/reviews.js"
 import paymentRoutes from "./routes/payments.js"
 import adminRoutes from "./routes/admin.js"
+import financialAccountingRoutes from "./routes/financialAccounting.js"
 import adminAuthRoutes from "./routes/adminAuth.js"
 import settingsRoutes from "./routes/settings.js"
 import commissionRoutes from "./routes/commission.js"
@@ -234,6 +235,7 @@ app.use(["/api/admin", "/api/deliveries"], async (req, res, next) => {
 })
 app.use("/api/admin", adminLegacySafety)
 app.use("/api/admin", adminRoutes)
+app.use("/api/admin/financial-accounting", financialAccountingRoutes)
 app.use("/api/admin-auth", adminLegacySafety)
 app.use("/api/admin-auth", adminAuthRoutes)
 app.use("/api/settings", settingsRoutes)
