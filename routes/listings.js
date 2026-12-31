@@ -1,5 +1,7 @@
 import express from "express"
 import mongoose from "mongoose"
+import crypto from "crypto"
+import DiscoveryEvent from "../models/DiscoveryEvent.js"
 import Listing from "../models/Listing.js"
 import User from "../models/User.js"
 import protect from "../middleware/auth.js"
@@ -10,7 +12,6 @@ import { universityKey } from "../utils/university.js"
 const router = express.Router()
 
 const TYPES = new Set(["product", "rent", "service"])
-const recentDiscoveryEvents = new Map()
 const eventWindowMs = { impression: 30 * 60 * 1000, detail: 5 * 60 * 1000, save: 2 * 60 * 1000, cart: 2 * 60 * 1000 }
 
 // Never sent on public endpoints: a provider's contact details would let buyers bypass
@@ -113,13 +114,32 @@ router.get("/", async (req, res) => {
     const page = clampInt(req.query.page, 1, 1, 1000)
     const limit = clampInt(req.query.limit, 16, 1, 100)
     const discovery = req.query.sort !== "newest" && !seller
-    // Fetch a bounded candidate pool, rank in application memory, and paginate after
-    // ranking. This avoids a costly transaction-history aggregation on every browse.
-    const candidates = await Listing.find(filter)
-      .select(PRIVATE_FIELDS)
-      .populate("seller", PUBLIC_SELLER_FIELDS)
-      .limit(discovery ? 500 : Math.min(500, page * limit))
-      .lean()
+    // Product discovery uses balanced candidate sources so an arbitrary first 500
+    // database rows cannot permanently exclude good listings from ranking.
+    let candidates
+    if (discovery && filter.type === "product") {
+      const query = () => Listing.find(filter).select(PRIVATE_FIELDS).lean()
+      const [recentPool, engagedPool, purchasePool, lowExposurePool, explorationPool] = await Promise.all([
+        query().sort({ createdAt: -1, _id: 1 }).limit(250),
+        query().sort({ "discoveryStats.updatedAt": -1, "discoveryStats.addToCart": -1, _id: 1 }).limit(250),
+        query().sort({ "discoveryStats.completedOrders": -1, "discoveryStats.lastCompletedOrderAt": -1, _id: 1 }).limit(250),
+        query().sort({ "discoveryStats.impressions": 1, createdAt: -1, _id: 1 }).limit(250),
+        Listing.aggregate([{ $match: filter }, { $sample: { size: 200 } }, { $project: { _id: 1 } }])
+          .then(rows => rows.length
+            ? Listing.find({ _id: { $in: rows.map(row => row._id) }, ...filter }).select(PRIVATE_FIELDS).lean()
+            : []),
+      ])
+      const byId = new Map()
+      for (const item of [...recentPool, ...engagedPool, ...purchasePool, ...lowExposurePool, ...explorationPool]) byId.set(String(item._id), item)
+      candidates = [...byId.values()]
+      await Listing.populate(candidates, { path: "seller", select: PUBLIC_SELLER_FIELDS })
+    } else {
+      candidates = await Listing.find(filter)
+        .select(PRIVATE_FIELDS)
+        .populate("seller", PUBLIC_SELLER_FIELDS)
+        .limit(discovery ? 500 : Math.min(500, page * limit))
+        .lean()
+    }
 
     const bayes = (rating, reviews) => ((Math.max(0, Number(rating) || 0) * Math.max(0, Number(reviews) || 0)) + 10.5) / (Math.max(0, Number(reviews) || 0) + 3)
     const scoreListing = item => {
@@ -128,6 +148,10 @@ router.get("/", async (req, res) => {
       const clicks = Math.max(0, Number(stats.detailViews) || 0)
       const saves = Math.max(0, Number(stats.saves) || 0)
       const carts = Math.max(0, Number(stats.addToCart) || 0)
+      const completedOrders = Math.max(0, Number(stats.completedOrders) || 0)
+      const purchaseAt = stats.lastCompletedOrderAt ? new Date(stats.lastCompletedOrderAt).getTime() : 0
+      const purchaseAgeDays = purchaseAt > 0 && Number.isFinite(purchaseAt) ? Math.max(0, (Date.now() - purchaseAt) / 86400000) : Infinity
+      const recentPurchases = Number.isFinite(purchaseAgeDays) ? completedOrders * Math.pow(0.5, purchaseAgeDays / 30) : 0
       const ctr = (clicks + 2) / (impressions + 20)
       const saveRate = (saves + 1) / (clicks + 10)
       const cartRate = (carts + 1) / (clicks + 10)
@@ -142,8 +166,9 @@ router.get("/", async (req, res) => {
       // Exposure correction is based on impressions, not publication date. It gives
       // unseen listings a small test opportunity without automatically boosting newness.
       const exploration = Math.min(1.1, 1.1 / Math.sqrt(impressions + 1))
-      const popularity = Math.min(1.2, Math.log1p(clicks + saves * 2 + carts * 3) * 0.18)
-      return (quality + engagement + popularity + exploration) * stock
+      const popularity = Math.min(1.2, Math.log1p(clicks + saves * 2 + carts * 3 + recentPurchases * 8) * 0.18)
+      const purchaseQuality = Math.min(0.8, Math.log1p(recentPurchases) * 0.2)
+      return (quality + engagement + popularity + exploration + purchaseQuality) * stock
     }
 
     let ranked = candidates.map(item => ({ ...item, _discoveryScore: scoreListing(item) }))
@@ -172,7 +197,7 @@ router.get("/", async (req, res) => {
       ranked.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
     }
     const listings = ranked.slice((page - 1) * limit, page * limit).map(({ _discoveryScore, ...item }) => item)
-    res.set("X-Discovery-Engine", discovery ? "quality-engagement-v1" : "newest")
+    res.set("X-Discovery-Engine", discovery ? "quality-engagement-v3-purchases-balanced-pool" : "newest")
     res.json(listings)
   } catch (err) {
     console.error("Listings fetch failed:", err)
@@ -204,27 +229,32 @@ router.post("/:id/engagement", async (req, res) => {
     }
     const field = fieldByEvent[event]
     if (!field) return res.status(400).json({ message: "Unsupported engagement event" })
+
     const sessionId = typeof req.body?.sessionId === "string" && /^[A-Za-z0-9-]{16,80}$/.test(req.body.sessionId)
       ? req.body.sessionId
-      : String(req.ip || "unknown")
-    const dedupeKey = `${sessionId}:${req.params.id}:${event}`
-    const now = Date.now()
-    const previous = recentDiscoveryEvents.get(dedupeKey) || 0
-    if (now - previous < eventWindowMs[event]) return res.status(204).end()
-    recentDiscoveryEvents.set(dedupeKey, now)
-    if (recentDiscoveryEvents.size > 20000) {
-      for (const [key, at] of recentDiscoveryEvents) if (now - at > 60 * 60 * 1000) recentDiscoveryEvents.delete(key)
-      if (recentDiscoveryEvents.size > 20000) recentDiscoveryEvents.delete(recentDiscoveryEvents.keys().next().value)
+      : String(req.ip || "unknown").slice(0, 100)
+    const windowMs = eventWindowMs[event]
+    const bucket = Math.floor(Date.now() / windowMs)
+    const ipPart = String(req.ip || "unknown").slice(0, 100)
+    const eventKey = crypto.createHash("sha256")
+      .update(`${sessionId}:${ipPart}:${req.params.id}:${event}:${bucket}`)
+      .digest("hex")
+
+    try {
+      await DiscoveryEvent.create({ eventKey, expiresAt: new Date((bucket + 2) * windowMs) })
+    } catch (err) {
+      if (err?.code === 11000) return res.status(204).end()
+      throw err
     }
-    // Only active listings receive signals. A buyer cannot set arbitrary counters or fields.
+
     await Listing.updateOne(
-      { _id: req.params.id, status: "Active" },
+      { _id: req.params.id, status: "Active", type: "product" },
       { $inc: { [field]: 1 }, $set: { "discoveryStats.updatedAt": new Date() } }
     )
-    res.status(204).end()
+    return res.status(204).end()
   } catch (err) {
     console.error("Discovery event failed:", err?.message || err)
-    res.status(204).end() // analytics must never interrupt shopping
+    return res.status(204).end()
   }
 })
 
@@ -244,13 +274,18 @@ router.get("/discovery", async (req, res) => {
 
     // Combine recent, recently-engaged and low-exposure pools so one sort order
     // cannot decide which listings are even eligible for the four shelves.
-    const [recentPool, engagedPool, lowExposurePool] = await Promise.all([
+    const [recentPool, engagedPool, purchasePool, lowExposurePool, explorationPool] = await Promise.all([
       query().sort({ createdAt: -1, _id: 1 }).limit(250),
       query().sort({ "discoveryStats.updatedAt": -1, "discoveryStats.addToCart": -1, _id: 1 }).limit(250),
+      query().sort({ "discoveryStats.completedOrders": -1, "discoveryStats.lastCompletedOrderAt": -1, _id: 1 }).limit(250),
       query().sort({ "discoveryStats.impressions": 1, createdAt: -1, _id: 1 }).limit(250),
+      Listing.aggregate([{ $match: base }, { $sample: { size: 200 } }, { $project: { _id: 1 } }])
+        .then(rows => rows.length
+          ? Listing.find({ _id: { $in: rows.map(row => row._id) }, ...base }).select(PRIVATE_FIELDS).lean()
+          : []),
     ])
     const byId = new Map()
-    for (const item of [...recentPool, ...engagedPool, ...lowExposurePool]) byId.set(String(item._id), item)
+    for (const item of [...recentPool, ...engagedPool, ...purchasePool, ...lowExposurePool, ...explorationPool]) byId.set(String(item._id), item)
     const candidates = [...byId.values()]
     await Listing.populate(candidates, { path: "seller", select: PUBLIC_SELLER_FIELDS })
     const now = Date.now()
@@ -273,6 +308,11 @@ router.get("/discovery", async (req, res) => {
       const recentClicks = clicks * decay
       const recentSaves = saves * decay
       const recentCarts = carts * decay
+      const completedOrders = Math.max(0, Number(stats.completedOrders) || 0)
+      const purchaseAt = stats.lastCompletedOrderAt ? new Date(stats.lastCompletedOrderAt).getTime() : 0
+      const purchaseAgeDays = purchaseAt > 0 && Number.isFinite(purchaseAt) ? Math.max(0, (now - purchaseAt) / 86400000) : Infinity
+      const purchaseDecay = Number.isFinite(purchaseAgeDays) ? Math.pow(0.5, purchaseAgeDays / 30) : 0
+      const recentPurchases = completedOrders * purchaseDecay
       const seller = item.seller || {}
       const listingRep = bayes(item.rating, item.reviews)
       const sellerRep = bayes(seller.sellerRating, seller.sellerReviewCount)
@@ -295,10 +335,11 @@ router.get("/discovery", async (req, res) => {
         exploration,
         exposure,
         ageSinceCreated,
-        recentActivity: recentClicks + recentSaves * 2 + recentCarts * 3,
-        popularity: recentClicks + recentSaves * 2 + recentCarts * 4,
-        promising: (quality * stock) + (engagement * 0.9) + (exploration * 0.25),
-        recommended: (quality * stock) + (engagement * 0.65) + (Math.log1p(recentClicks + recentSaves * 2 + recentCarts * 3) * 0.35) + (exploration * 0.3),
+        recentActivity: recentClicks + recentSaves * 2 + recentCarts * 3 + recentPurchases * 5,
+        popularity: recentClicks + recentSaves * 2 + recentCarts * 4 + recentPurchases * 8,
+        recentPurchases,
+        promising: (quality * stock) + (engagement * 0.9) + (exploration * 0.25) + (Math.log1p(recentPurchases) * 0.8),
+        recommended: (quality * stock) + (engagement * 0.65) + (Math.log1p(recentClicks + recentSaves * 2 + recentCarts * 3) * 0.35) + (Math.log1p(recentPurchases) * 0.7) + (exploration * 0.3),
         discover: (quality * stock) + (exploration * 0.75) + (1 / Math.sqrt(exposure + 1)) * 0.5,
       }
     }
