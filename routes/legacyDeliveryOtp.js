@@ -346,23 +346,39 @@ router.put("/:id/confirm-otp", asyncRoute(async (req, res, next) => {
       )
       if (!completedDelivery) throw Object.assign(new Error("Delivery code was already used or the delivery changed."), { statusCode: 409 })
 
+      const countPurchase = order.environment === "live" && order.isSimulatedPayment !== true && order.type === "product" && Boolean(order.listing)
+      const completionFilter = {
+        _id: order._id,
+        paymentStatus: "escrow_held",
+        fulfillmentStatus: "delivered_pending_otp",
+      }
+      const completionSet = {
+        fulfillmentStatus: "completed",
+        completedAt,
+        paymentStatus: "release_pending",
+        status: "Completed",
+      }
+      if (countPurchase) {
+        completionFilter.discoveryPurchaseCountedAt = null
+        completionSet.discoveryPurchaseCountedAt = completedAt
+      }
       completedOrder = await Order.findOneAndUpdate(
-        {
-          _id: order._id,
-          paymentStatus: "escrow_held",
-          fulfillmentStatus: "delivered_pending_otp",
-        },
-        {
-          $set: {
-            fulfillmentStatus: "completed",
-            completedAt,
-            paymentStatus: "release_pending",
-            status: "Completed",
-          },
-        },
+        completionFilter,
+        { $set: completionSet },
         { new: true, session }
       )
       if (!completedOrder) throw Object.assign(new Error("Order state changed; completion was cancelled safely."), { statusCode: 409 })
+
+      if (countPurchase) {
+        await Listing.updateOne(
+          { _id: order.listing, type: "product" },
+          {
+            $inc: { "discoveryStats.completedOrders": 1 },
+            $set: { "discoveryStats.lastCompletedOrderAt": completedAt, "discoveryStats.updatedAt": completedAt },
+          },
+          { session }
+        )
+      }
 
       await Rider.updateOne(
         { _id: riderId, activeDelivery: attempt._id },
@@ -441,3 +457,4 @@ router.put("/:id/confirm-otp", asyncRoute(async (req, res, next) => {
 }))
 
 export default router
+
