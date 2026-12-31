@@ -233,6 +233,10 @@ const orderSchema = new mongoose.Schema(
       default: null,
     },
 
+    // Server-only idempotency markers for discovery purchase accounting.
+    discoveryPurchaseCountedAt: { type: Date, default: null, select: false },
+    discoveryPurchaseReversedAt: { type: Date, default: null, select: false },
+
     cancelledAt: {
       type: Date,
       default: null,
