@@ -46,6 +46,19 @@ const orderModeFilter = mode => mode === "testing"
   ? { environment: "testing", isSimulatedPayment: true }
   : { environment: "live", isSimulatedPayment: { $ne: true } }
 
+async function latestCountedPurchaseAt(listingId, session) {
+  const latest = await Order.findOne({
+    listing: listingId,
+    type: "product",
+    environment: "live",
+    isSimulatedPayment: { $ne: true },
+    fulfillmentStatus: "completed",
+    discoveryPurchaseCountedAt: { $ne: null },
+    discoveryPurchaseReversedAt: null,
+  }).sort({ completedAt: -1 }).select("completedAt").session(session).lean()
+  return latest?.completedAt || null
+}
+
 async function runTransaction(res, callback) {
   const session = await mongoose.startSession()
   try {
@@ -160,11 +173,28 @@ router.post("/:checkoutId/open-dispute", async (req, res) => {
     if (group.environment !== "live" || await getEnvironmentMode() !== "live") throw error("Disputes for testing orders require the testing workflow.",403)
     if (group.status === "disputed") return { checkoutId:group.id,status:"disputed",message:"Dispute already open." }
     if (group.status !== "verified") throw error("This checkout cannot open a new dispute.")
-    const orders = await Order.find({ _id: { $in: group.orderIds } }).session(session)
+    const orders = await Order.find({ _id: { $in: group.orderIds } }).select("+discoveryPurchaseCountedAt +discoveryPurchaseReversedAt").session(session)
     if (orders.length !== group.orderIds.length) throw error("Missing seller order; contact support.")
     if (orders.some(o => ["refunded", "refund_pending"].includes(o.paymentStatus))) throw error("Checkout is already in refund handling.")
     const settled = orders.filter(o => o.paymentStatus === "released")
     const now = new Date()
+    // Remove disputed completed orders from discovery popularity until resolved.
+    for (const order of orders) {
+      if (order.paymentStatus === "released" || order.type !== "product" || !order.listing || !order.discoveryPurchaseCountedAt || order.discoveryPurchaseReversedAt) continue
+      const marked = await Order.updateOne(
+        { _id: order._id, discoveryPurchaseCountedAt: { $ne: null }, discoveryPurchaseReversedAt: null },
+        { $set: { discoveryPurchaseReversedAt: now } },
+        { session }
+      )
+      if (marked.modifiedCount === 1) {
+        const lastPurchaseAt = await latestCountedPurchaseAt(order.listing, session)
+        await Listing.updateOne(
+          { _id: order.listing, type: "product", "discoveryStats.completedOrders": { $gt: 0 } },
+          { $inc: { "discoveryStats.completedOrders": -1 }, $set: { "discoveryStats.lastCompletedOrderAt": lastPurchaseAt, "discoveryStats.updatedAt": now } },
+          { session }
+        )
+      }
+    }
     // Update only unreleased orders. A completed payout is never reversed by a database edit.
     await Order.updateMany({ _id: { $in: orders.filter(o => ["escrow_held", "release_pending"].includes(o.paymentStatus)).map(o => o._id) }, paymentStatus: { $in:["escrow_held", "release_pending"] } }, { $set: { paymentStatus:"disputed", status:"Disputed — Settlement Frozen" } }, { session })
     group.status = "disputed"; group.disputeOpenedAt = now; group.disputeReason = reason.trim()
@@ -181,13 +211,29 @@ router.post("/:checkoutId/resolve-dispute", requireAdminAuth, requirePermission(
   return runTransaction(res, async session => {
     const group = await CheckoutGroup.findById(req.params.checkoutId).session(session)
     if (!group || group.status !== "disputed" || group.environment !== "live" || await getEnvironmentMode() !== "live") throw error("Checkout is not in a resolvable dispute.")
-    const orders = await Order.find({ _id: { $in:group.orderIds } }).session(session)
+    const orders = await Order.find({ _id: { $in:group.orderIds } }).select("+discoveryPurchaseCountedAt +discoveryPurchaseReversedAt").session(session)
     if (orders.length !== group.orderIds.length || orders.some(o => !["disputed","released"].includes(o.paymentStatus))) throw error("Financial state changed; manual reconciliation required.")
     if (decision === "refund_review" && orders.some(o => o.paymentStatus === "released")) throw error("One or more payouts already recorded; full refund cannot be marked pending without manual recovery.")
     for (const o of orders.filter(o=>o.paymentStatus === "disputed")) {
       const next = decision === "refund_review" ? "refund_pending" : o.fulfillmentStatus === "completed" ? "release_pending" : "escrow_held"
       const changed = await Order.updateOne({ _id:o._id,paymentStatus:"disputed" }, { $set:{ paymentStatus:next,status:decision === "refund_review" ? "Refund Review" : "Dispute Resolved" } }, {session})
       if (changed.modifiedCount !== 1) throw error("Concurrent order update detected.")
+      if (decision === "resume" && o.type === "product" && o.listing && o.discoveryPurchaseCountedAt && o.discoveryPurchaseReversedAt) {
+        const restored = await Order.updateOne(
+          { _id: o._id, discoveryPurchaseCountedAt: { $ne: null }, discoveryPurchaseReversedAt: { $ne: null } },
+          { $set: { discoveryPurchaseReversedAt: null } },
+          { session }
+        )
+        if (restored.modifiedCount === 1) {
+          const restoredAt = new Date()
+          const lastPurchaseAt = await latestCountedPurchaseAt(o.listing, session)
+          await Listing.updateOne(
+            { _id: o.listing, type: "product" },
+            { $inc: { "discoveryStats.completedOrders": 1 }, $set: { "discoveryStats.lastCompletedOrderAt": lastPurchaseAt, "discoveryStats.updatedAt": restoredAt } },
+            { session }
+          )
+        }
+      }
     }
     group.status = decision === "refund_review" ? "refund_pending" : "verified"
     if (decision === "refund_review") { group.refundRequestedAt = new Date();group.refundReason = `Admin dispute resolution: ${notes.trim()}` }
@@ -234,8 +280,17 @@ router.post("/:checkoutId/orders/:orderId/confirm-delivery", protect, async (req
       return { verified: false, attemptsRemaining: 5 - record.attempts, message: "Incorrect delivery code." }
     }
     const now = new Date()
-    const updated = await Order.updateOne({ _id: order._id, paymentStatus: "escrow_held", fulfillmentStatus: { $in: ["awaiting_delivery", "delivery_in_progress", "delivered_pending_otp"] } }, { $set: { fulfillmentStatus: "completed", paymentStatus: "release_pending", completedAt: now, status: "Delivery Confirmed — Payout Pending" } }, { session })
+    const countPurchase = order.environment === "live" && order.isSimulatedPayment !== true && order.type === "product" && Boolean(order.listing)
+    const completionFilter = { _id: order._id, paymentStatus: "escrow_held", fulfillmentStatus: { $in: ["awaiting_delivery", "delivery_in_progress", "delivered_pending_otp"] } }
+    const completionSet = { fulfillmentStatus: "completed", paymentStatus: "release_pending", completedAt: now, status: "Delivery Confirmed — Payout Pending" }
+    if (countPurchase) { completionFilter.discoveryPurchaseCountedAt = null; completionSet.discoveryPurchaseCountedAt = now }
+    const updated = await Order.updateOne(completionFilter, { $set: completionSet }, { session })
     if (updated.modifiedCount !== 1) throw error("Order changed during confirmation.")
+    if (countPurchase) await Listing.updateOne(
+      { _id: order.listing, type: "product" },
+      { $inc: { "discoveryStats.completedOrders": 1 }, $set: { "discoveryStats.lastCompletedOrderAt": now, "discoveryStats.updatedAt": now } },
+      { session }
+    )
     record.confirmedAt = now; record.otpHash = null; await record.save({ session })
     return { verified: true, orderId: order.id, paymentStatus: "release_pending", message: "Delivery confirmed. The seller\u2019s payout is being released automatically." }
   })
@@ -282,8 +337,17 @@ const confirmRiderDelivery = async (req,res) => {
       record.attempts++;await record.save({session});return {verified:false,attemptsRemaining:5-record.attempts,message:"Incorrect delivery code."}
     }
     const now=new Date()
-    const moved=await Order.updateOne({_id:order._id,paymentStatus:"escrow_held",fulfillmentStatus:"delivered_pending_otp"},{$set:{paymentStatus:"release_pending",fulfillmentStatus:"completed",completedAt:now,status:"Delivery Confirmed — Payout Pending"}},{session})
+    const countPurchase = order.environment === "live" && order.isSimulatedPayment !== true && order.type === "product" && Boolean(order.listing)
+    const completionFilter = {_id:order._id,paymentStatus:"escrow_held",fulfillmentStatus:"delivered_pending_otp"}
+    const completionSet = {paymentStatus:"release_pending",fulfillmentStatus:"completed",completedAt:now,status:"Delivery Confirmed — Payout Pending"}
+    if (countPurchase) { completionFilter.discoveryPurchaseCountedAt = null; completionSet.discoveryPurchaseCountedAt = now }
+    const moved=await Order.updateOne(completionFilter,{$set:completionSet},{session})
     if(moved.modifiedCount!==1) throw error("Order changed during confirmation.")
+    if (countPurchase) await Listing.updateOne(
+      {_id:order.listing,type:"product"},
+      {$inc:{"discoveryStats.completedOrders":1},$set:{"discoveryStats.lastCompletedOrderAt":now,"discoveryStats.updatedAt":now}},
+      {session}
+    )
     delivery.status="completed";delivery.otpVerified=true;delivery.completedAt=now;delivery.otp=null;await delivery.save({session})
     funding.status="delivery_confirmed";await funding.save({session})
     record.confirmedAt=now;record.otpHash=null;await record.save({session})
@@ -382,12 +446,28 @@ router.post("/:checkoutId/record-refund", requireAdminAuth, requirePermission("m
   return runTransaction(res, async session => {
     const group = await CheckoutGroup.findById(req.params.checkoutId).session(session)
     if (!group || group.status !== "refund_pending" || group.environment !== "live" || await getEnvironmentMode() !== "live") throw error("Checkout is not awaiting a refund.")
-    const orders = await Order.find({ _id: { $in: group.orderIds } }).session(session)
+    const orders = await Order.find({ _id: { $in: group.orderIds } }).select("+discoveryPurchaseCountedAt +discoveryPurchaseReversedAt").session(session)
     if (orders.length !== group.orderIds.length || orders.some(o => o.paymentStatus !== "refund_pending" || o.environment !== "live" || o.releasedAt)) throw error("Order state conflict. Manual reconciliation required.")
     const riderCommitments = await RiderFundingChoice.find({ order: { $in: group.orderIds }, status: { $in: ["dispatched", "delivery_confirmed", "rider_paid"] } }).session(session)
     if (riderCommitments.length) throw error("Rider commitments exist. Finance must reconcile delivery obligations before recording a full refund.")
     if (money(req.body.confirmedAmount) !== money(group.amount) || money(orders.reduce((sum, o) => sum + o.amount, 0)) !== money(group.amount)) throw error("Full refund amount mismatch.")
     const now = new Date()
+    for (const order of orders) {
+      if (order.paymentStatus === "released" || order.type !== "product" || !order.listing || !order.discoveryPurchaseCountedAt || order.discoveryPurchaseReversedAt) continue
+      const marked = await Order.updateOne(
+        { _id: order._id, discoveryPurchaseCountedAt: { $ne: null }, discoveryPurchaseReversedAt: null },
+        { $set: { discoveryPurchaseReversedAt: now } },
+        { session }
+      )
+      if (marked.modifiedCount === 1) {
+        const lastPurchaseAt = await latestCountedPurchaseAt(order.listing, session)
+        await Listing.updateOne(
+          { _id: order.listing, type: "product", "discoveryStats.completedOrders": { $gt: 0 } },
+          { $inc: { "discoveryStats.completedOrders": -1 }, $set: { "discoveryStats.lastCompletedOrderAt": lastPurchaseAt, "discoveryStats.updatedAt": now } },
+          { session }
+        )
+      }
+    }
     await GroupTransfer.create([{ checkoutId: group.id, order: null, direction: "buyer_refund", amount: group.amount, network: req.body.network.trim().toUpperCase(), recipient: req.body.recipient.trim(), externalReference: req.body.externalReference.trim().toUpperCase(), verifiedBy: req.adminUser.email, verifiedAt: now, notes: req.body.notes || "" }], { session })
     const update = await Order.updateMany({ _id: { $in: group.orderIds }, paymentStatus: "refund_pending" }, { $set: { paymentStatus: "refunded", refundedAt: now, fulfillmentStatus: "cancelled", cancelled: true, cancelledAt: now, status: "Refunded" } }, { session })
     if (update.modifiedCount !== orders.length) throw error("Refund state changed; aborting.")
