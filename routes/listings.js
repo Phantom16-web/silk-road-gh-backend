@@ -115,38 +115,19 @@ router.get("/", async (req, res) => {
     const discovery = req.query.sort !== "newest" && !seller
     // Fetch a bounded candidate pool, rank in application memory, and paginate after
     // ranking. This avoids a costly transaction-history aggregation on every browse.
-    let candidates
-    if (discovery) {
-      // Build a balanced, deterministic candidate pool: half low-exposure listings
-      // (fair testing) and half proven-engagement listings (relevance/popularity).
-      // A plain unsorted limit made the ranking depend on MongoDB's natural order.
-      const poolSize = 500
-      const [underexposed, engaged] = await Promise.all([
-        Listing.find(filter).select(PRIVATE_FIELDS).sort({ "discoveryStats.impressions": 1, createdAt: -1, _id: 1 }).limit(Math.floor(poolSize / 2)).lean(),
-        Listing.find(filter).select(PRIVATE_FIELDS).sort({ "discoveryStats.addToCart": -1, "discoveryStats.detailViews": -1, "discoveryStats.saves": -1, createdAt: -1, _id: 1 }).limit(Math.ceil(poolSize / 2)).lean(),
-      ])
-      const unique = new Map()
-      for (const item of [...underexposed, ...engaged]) unique.set(String(item._id), item)
-      candidates = [...unique.values()]
-      await Listing.populate(candidates, { path: "seller", select: PUBLIC_SELLER_FIELDS })
-    } else {
-      candidates = await Listing.find(filter)
-        .select(PRIVATE_FIELDS)
-        .populate("seller", PUBLIC_SELLER_FIELDS)
-        .sort({ createdAt: -1, _id: 1 })
-        .limit(Math.min(500, page * limit))
-        .lean()
-    }
+    const candidates = await Listing.find(filter)
+      .select(PRIVATE_FIELDS)
+      .populate("seller", PUBLIC_SELLER_FIELDS)
+      .limit(discovery ? 500 : Math.min(500, page * limit))
+      .lean()
 
     const bayes = (rating, reviews) => ((Math.max(0, Number(rating) || 0) * Math.max(0, Number(reviews) || 0)) + 10.5) / (Math.max(0, Number(reviews) || 0) + 3)
     const scoreListing = item => {
       const stats = item.discoveryStats || {}
-      const ageMs = Math.max(0, Date.now() - new Date(stats.updatedAt || item.createdAt || Date.now()).getTime())
-      const decay = Math.pow(0.5, ageMs / (30 * 24 * 60 * 60 * 1000))
-      const impressions = Math.max(0, Number(stats.impressions) || 0) * decay
-      const clicks = Math.max(0, Number(stats.detailViews) || 0) * decay
-      const saves = Math.max(0, Number(stats.saves) || 0) * decay
-      const carts = Math.max(0, Number(stats.addToCart) || 0) * decay
+      const impressions = Math.max(0, Number(stats.impressions) || 0)
+      const clicks = Math.max(0, Number(stats.detailViews) || 0)
+      const saves = Math.max(0, Number(stats.saves) || 0)
+      const carts = Math.max(0, Number(stats.addToCart) || 0)
       const ctr = (clicks + 2) / (impressions + 20)
       const saveRate = (saves + 1) / (clicks + 10)
       const cartRate = (carts + 1) / (clicks + 10)
@@ -191,7 +172,7 @@ router.get("/", async (req, res) => {
       ranked.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
     }
     const listings = ranked.slice((page - 1) * limit, page * limit).map(({ _discoveryScore, ...item }) => item)
-    res.set("X-Discovery-Engine", discovery ? "quality-engagement-v2-balanced-decay" : "newest")
+    res.set("X-Discovery-Engine", discovery ? "quality-engagement-v1" : "newest")
     res.json(listings)
   } catch (err) {
     console.error("Listings fetch failed:", err)
@@ -244,6 +225,109 @@ router.post("/:id/engagement", async (req, res) => {
   } catch (err) {
     console.error("Discovery event failed:", err?.message || err)
     res.status(204).end() // analytics must never interrupt shopping
+  }
+})
+
+// @route GET /api/listings/discovery — four independently ranked homepage shelves.
+// Engagement is time-decayed and treated as a discovery signal, never as proof of a sale.
+router.get("/discovery", async (req, res) => {
+  try {
+    const limit = clampInt(req.query.limit, 16, 8, 16)
+    const base = {
+      status: "Active",
+      type: "product",
+      $or: [{ stockQuantity: { $gt: 0 } }, { stockQuantity: { $exists: false } }],
+    }
+    const query = () => Listing.find(base)
+      .select(PRIVATE_FIELDS)
+      .lean()
+
+    // Combine recent, recently-engaged and low-exposure pools so one sort order
+    // cannot decide which listings are even eligible for the four shelves.
+    const [recentPool, engagedPool, lowExposurePool] = await Promise.all([
+      query().sort({ createdAt: -1, _id: 1 }).limit(250),
+      query().sort({ "discoveryStats.updatedAt": -1, "discoveryStats.addToCart": -1, _id: 1 }).limit(250),
+      query().sort({ "discoveryStats.impressions": 1, createdAt: -1, _id: 1 }).limit(250),
+    ])
+    const byId = new Map()
+    for (const item of [...recentPool, ...engagedPool, ...lowExposurePool]) byId.set(String(item._id), item)
+    const candidates = [...byId.values()]
+    await Listing.populate(candidates, { path: "seller", select: PUBLIC_SELLER_FIELDS })
+    const now = Date.now()
+    const bayes = (rating, reviews) => {
+      const count = Math.max(0, Number(reviews) || 0)
+      return ((Math.max(0, Number(rating) || 0) * count) + 10.5) / (count + 3)
+    }
+    const metrics = item => {
+      const stats = item.discoveryStats || {}
+      const impressions = Math.max(0, Number(stats.impressions) || 0)
+      const clicks = Math.max(0, Number(stats.detailViews) || 0)
+      const saves = Math.max(0, Number(stats.saves) || 0)
+      const carts = Math.max(0, Number(stats.addToCart) || 0)
+      // Aggregate counters do not retain per-event timestamps. This is a
+      // freshness-weighted aggregate, not a precise rolling 30-day event count.
+      const signalAt = stats.updatedAt || item.createdAt || now
+      const signalTime = new Date(signalAt).getTime()
+      const ageDays = Number.isFinite(signalTime) ? Math.max(0, (now - signalTime) / 86400000) : 0
+      const decay = Math.pow(0.5, ageDays / 30) // 30-day half-life
+      const recentClicks = clicks * decay
+      const recentSaves = saves * decay
+      const recentCarts = carts * decay
+      const seller = item.seller || {}
+      const listingRep = bayes(item.rating, item.reviews)
+      const sellerRep = bayes(seller.sellerRating, seller.sellerReviewCount)
+      const desc = Math.min(1, String(item.desc || "").trim().length / 300)
+      const imageCount = Array.isArray(item.images) ? item.images.length : (item.image ? 1 : 0)
+      const imageQuality = Math.min(1, imageCount / 3)
+      const stock = Number(item.stockQuantity ?? 1) > 0 ? 1 : 0.15
+      const quality = (desc * 1.6) + (imageQuality * 1.2) + (Math.max(0, listingRep - 2.5) * 0.65) + (Math.max(0, sellerRep - 2.5) * 0.8)
+      const ctr = (recentClicks + 1) / (impressions * decay + 20)
+      const saveRate = (recentSaves + 1) / (recentClicks + 10)
+      const cartRate = (recentCarts + 1) / (recentClicks + 10)
+      const engagement = Math.min(2.4, ctr * 3 + saveRate * 2 + cartRate * 3)
+      const exposure = Math.max(0, impressions * decay)
+      const exploration = Math.min(1.1, 1.1 / Math.sqrt(exposure + 1))
+      const createdTime = new Date(item.createdAt || now).getTime()
+      const ageSinceCreated = Number.isFinite(createdTime) ? Math.max(0, (now - createdTime) / 86400000) : 0
+      return {
+        quality: quality * stock,
+        engagement,
+        exploration,
+        exposure,
+        ageSinceCreated,
+        recentActivity: recentClicks + recentSaves * 2 + recentCarts * 3,
+        popularity: recentClicks + recentSaves * 2 + recentCarts * 4,
+        promising: (quality * stock) + (engagement * 0.9) + (exploration * 0.25),
+        recommended: (quality * stock) + (engagement * 0.65) + (Math.log1p(recentClicks + recentSaves * 2 + recentCarts * 3) * 0.35) + (exploration * 0.3),
+        discover: (quality * stock) + (exploration * 0.75) + (1 / Math.sqrt(exposure + 1)) * 0.5,
+      }
+    }
+    const scored = candidates.map(item => ({ item, score: metrics(item) }))
+    const used = new Set()
+    const pick = (key, eligible, scoreKey) => {
+      const rows = scored.filter(row => eligible(row) && !used.has(String(row.item._id)))
+        .sort((a, b) => b.score[scoreKey] - a.score[scoreKey] || new Date(b.item.createdAt || 0) - new Date(a.item.createdAt || 0) || String(a.item._id).localeCompare(String(b.item._id)))
+      const selected = []
+      const sellerCounts = new Map()
+      for (const row of rows) {
+        const sellerId = String(row.item.seller?._id || row.item.seller || "unknown")
+        if ((sellerCounts.get(sellerId) || 0) >= 2) continue
+        selected.push(row.item)
+        used.add(String(row.item._id))
+        sellerCounts.set(sellerId, (sellerCounts.get(sellerId) || 0) + 1)
+        if (selected.length >= limit) break
+      }
+      return selected
+    }
+    const recommended = pick("recommended", () => true, "recommended")
+    const popular = pick("popular", row => row.score.recentActivity >= 1, "popularity")
+    const promising = pick("promising", row => row.score.ageSinceCreated <= 30, "promising")
+    const discover = pick("discover", row => row.score.exposure <= 20, "discover")
+    res.set("X-Discovery-Engine", "homepage-shelves-v1")
+    res.json({ recommended, popular, promising, discover })
+  } catch (err) {
+    console.error("Homepage discovery fetch failed:", err)
+    res.status(500).json({ message: "Could not load homepage discovery shelves" })
   }
 })
 
@@ -366,4 +450,3 @@ router.delete("/:id", protect, async (req, res) => {
 
 export { validateNewListing }
 export default router
-
