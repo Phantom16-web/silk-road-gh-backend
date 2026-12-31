@@ -37,7 +37,6 @@ const types = new Set(['product', 'rent', 'service'])
 const SORTS = new Set(['relevant', 'newest', 'price_asc', 'price_desc', 'rating'])
 const CACHE_TTL_MS = 5 * 1000
 const CACHE_MAX = 300
-const ENGAGEMENT_HALF_LIFE_MS = 30 * 24 * 60 * 60 * 1000
 
 // Acronyms that are safe to detect inside a free-text query. Ambiguous ones are
 // deliberately excluded ("mug", "pug", "central", "stu", "atu"...): a search for
@@ -316,22 +315,16 @@ export function rankStages({ boost, sort, page, limit, filters }) {
       _detailViews: { $max: [0, { $ifNull: ['$discoveryStats.detailViews', 0] }] },
       _saves: { $max: [0, { $ifNull: ['$discoveryStats.saves', 0] }] },
       _carts: { $max: [0, { $ifNull: ['$discoveryStats.addToCart', 0] }] },
-      _signalAgeMs: { $max: [0, { $subtract: [new Date(), { $ifNull: ['$discoveryStats.updatedAt', '$createdAt'] }] }] },
+      _completedOrders: { $max: [0, { $ifNull: ['$discoveryStats.completedOrders', 0] }] },
+      _lastPurchaseAt: { $ifNull: ['$discoveryStats.lastCompletedOrderAt', new Date(0)] },
     } },
     { $addFields: {
-      _decay: { $pow: [0.5, { $divide: ['$_signalAgeMs', ENGAGEMENT_HALF_LIFE_MS] }] },
-    } },
-    { $addFields: {
-      _impressions: { $multiply: ['$_impressions', '$_decay'] },
-      _detailViews: { $multiply: ['$_detailViews', '$_decay'] },
-      _saves: { $multiply: ['$_saves', '$_decay'] },
-      _carts: { $multiply: ['$_carts', '$_decay'] },
-    } },
-    { $addFields: {
+      _purchaseAgeDays: { $max: [0, { $divide: [{ $subtract: [new Date(), '$_lastPurchaseAt'] }, 86400000] }] },
       _ctr: { $divide: [{ $add: ['$_detailViews', 2] }, { $add: ['$_impressions', 20] }] },
       _saveRate: { $divide: [{ $add: ['$_saves', 1] }, { $add: ['$_detailViews', 10] }] },
       _cartRate: { $divide: [{ $add: ['$_carts', 1] }, { $add: ['$_detailViews', 10] }] },
       _exploration: { $min: [1.1, { $divide: [1.1, { $sqrt: { $add: ['$_impressions', 1] } }] }] },
+      _recentPurchases: { $multiply: ['$_completedOrders', { $pow: [0.5, { $divide: ['$_purchaseAgeDays', 30] }] }] },
     } },
     { $addFields: {
       _pAsc: { $ifNull: ['$_eff', 1e15] },
@@ -351,6 +344,7 @@ export function rankStages({ boost, sort, page, limit, filters }) {
             { $multiply: ['$_cartRate', 0.08] },
           ] }] },
           { $multiply: ['$_exploration', 0.04] },
+          { $min: [0.10, { $multiply: [0.025, { $ln: { $add: [1, '$_recentPurchases'] } }] }] },
         ] },
         campusExpr,
       ] },
@@ -406,7 +400,6 @@ export function buildAtlasPipeline({ keywords, filters, boost, sort, page, limit
     buildAtlasSearchStage(keywords),
     { $addFields: { _text: { $meta: 'searchScore' } } }, // materialise before any other stage
     { $match: filters.base },
-    { $sort: { _text: -1, createdAt: -1, _id: 1 } },
     { $limit: MAX_CANDIDATES },
     ...rankStages({ boost, sort, page, limit, filters }),
   ]
@@ -452,13 +445,12 @@ export function buildRegexPipeline({ keywords, query, filters, boost, sort, page
   const match = { ...filters.base, $and: [...(filters.base.$and || []), ...textMatch] }
   return [
     { $match: match },
+    { $limit: MAX_CANDIDATES },
     { $addFields: { _text: { $add: [
       { $cond: [{ $eq: [{ $toLower: { $ifNull: ['$title', ''] } }, query] }, 100, 0] },
       { $cond: [{ $regexMatch: { input: { $ifNull: ['$title', ''] }, regex: `^${q}`, options: 'i' } }, 50, 0] },
       ...termScores,
     ] } } },
-    { $sort: { _text: -1, createdAt: -1, _id: 1 } },
-    { $limit: MAX_CANDIDATES },
     ...rankStages({ boost, sort, page, limit, filters }),
   ]
 }
@@ -490,15 +482,18 @@ function inMemoryQualityScore(item) {
   const images = Array.isArray(item.images) && item.images.length >= 2 ? 1.04 : 1
   const stock = item.type === 'product' ? (Number(item.stockQuantity ?? 1) > 0 ? 1.04 : 0.82) : 1
   const stats = item.discoveryStats || {}
-  const ageMs = Math.max(0, Date.now() - new Date(stats.updatedAt || item.createdAt || Date.now()).getTime())
-  const decay = Math.pow(0.5, ageMs / ENGAGEMENT_HALF_LIFE_MS)
-  const impressions = Math.max(0, Number(stats.impressions) || 0) * decay
-  const clicks = Math.max(0, Number(stats.detailViews) || 0) * decay
-  const saves = Math.max(0, Number(stats.saves) || 0) * decay
-  const carts = Math.max(0, Number(stats.addToCart) || 0) * decay
+  const impressions = Math.max(0, Number(stats.impressions) || 0)
+  const clicks = Math.max(0, Number(stats.detailViews) || 0)
+  const saves = Math.max(0, Number(stats.saves) || 0)
+  const carts = Math.max(0, Number(stats.addToCart) || 0)
+  const completedOrders = Math.max(0, Number(stats.completedOrders) || 0)
+  const lastPurchaseAt = stats.lastCompletedOrderAt ? new Date(stats.lastCompletedOrderAt).getTime() : 0
+  const purchaseAgeDays = lastPurchaseAt > 0 && Number.isFinite(lastPurchaseAt) ? Math.max(0, (Date.now() - lastPurchaseAt) / 86400000) : Infinity
+  const recentPurchases = Number.isFinite(purchaseAgeDays) ? completedOrders * Math.pow(0.5, purchaseAgeDays / 30) : 0
   const engagement = 1 + Math.min(0.18, ((clicks + 2) / (impressions + 20)) * 0.08 + ((saves + 1) / (clicks + 10)) * 0.05 + ((carts + 1) / (clicks + 10)) * 0.08)
+  const purchaseBoost = 1 + Math.min(0.10, Math.log1p(recentPurchases) * 0.025)
   const exploration = 1 + Math.min(0.044, (1.1 / Math.sqrt(impressions + 1)) * 0.04)
-  return reputation * (0.92 + 0.08 * description) * images * stock * engagement * exploration
+  return reputation * (0.92 + 0.08 * description) * images * stock * engagement * purchaseBoost * exploration
 }
 
 async function runFuzzyMemory({ query, type, category, filters, sort, page, limit }) {
