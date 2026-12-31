@@ -43,6 +43,10 @@ const listingSchema = new mongoose.Schema({
     detailViews: { type: Number, default: 0, min: 0 },
     saves: { type: Number, default: 0, min: 0 },
     addToCart: { type: Number, default: 0, min: 0 },
+    // Only real, live product orders confirmed as fulfilled are counted here.
+    // Testing/simulated orders never contribute.
+    completedOrders: { type: Number, default: 0, min: 0 },
+    lastCompletedOrderAt: { type: Date, default: null },
     updatedAt: { type: Date, default: null },
   },
 
@@ -60,8 +64,10 @@ listingSchema.index({ status: 1, type: 1, price: 1 });
 listingSchema.index({ status: 1, type: 1, dailyRate: 1 });
 
 listingSchema.index({ status: 1, type: 1, 'discoveryStats.impressions': 1 });
+listingSchema.index({ status: 1, type: 1, 'discoveryStats.completedOrders': -1, 'discoveryStats.lastCompletedOrderAt': -1 });
 
 // Search Phase 4: campus filter used by the regex fallback path.
 listingSchema.index({ status: 1, universityKey: 1, createdAt: -1 });
 
 export default mongoose.model("Listing", listingSchema)
+
