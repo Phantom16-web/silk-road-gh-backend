@@ -304,27 +304,51 @@ router.get("/discovery", async (req, res) => {
     }
     const scored = candidates.map(item => ({ item, score: metrics(item) }))
     const used = new Set()
-    const pick = (key, eligible, scoreKey) => {
-      const rows = scored.filter(row => eligible(row) && !used.has(String(row.item._id)))
-        .sort((a, b) => b.score[scoreKey] - a.score[scoreKey] || new Date(b.item.createdAt || 0) - new Date(a.item.createdAt || 0) || String(a.item._id).localeCompare(String(b.item._id)))
+    // Share a small catalogue across shelves instead of letting the first shelf
+    // consume every available product. With a large catalogue each shelf can
+    // still receive the full requested limit.
+    const shelfLimit = Math.min(limit, Math.max(1, Math.ceil(candidates.length / 4)))
+    const fallbacks = { popular: false, promising: false, discover: false }
+    const pick = (eligible, scoreKey, fallbackScoreKey = scoreKey) => {
+      const sortBy = key => (a, b) => b.score[key] - a.score[key]
+        || new Date(b.item.createdAt || 0) - new Date(a.item.createdAt || 0)
+        || String(a.item._id).localeCompare(String(b.item._id))
       const selected = []
       const sellerCounts = new Map()
-      for (const row of rows) {
-        const sellerId = String(row.item.seller?._id || row.item.seller || "unknown")
-        if ((sellerCounts.get(sellerId) || 0) >= 2) continue
-        selected.push(row.item)
-        used.add(String(row.item._id))
-        sellerCounts.set(sellerId, (sellerCounts.get(sellerId) || 0) + 1)
-        if (selected.length >= limit) break
+      const addRows = rows => {
+        for (const row of rows) {
+          if (selected.length >= shelfLimit) break
+          const id = String(row.item._id)
+          if (used.has(id)) continue
+          const sellerId = String(row.item.seller?._id || row.item.seller || "unknown")
+          if ((sellerCounts.get(sellerId) || 0) >= 2) continue
+          selected.push(row.item)
+          used.add(id)
+          sellerCounts.set(sellerId, (sellerCounts.get(sellerId) || 0) + 1)
+        }
       }
-      return selected
+      addRows(scored.filter(row => eligible(row) && !used.has(String(row.item._id))).sort(sortBy(scoreKey)))
+      const usedPrimaryCount = selected.length
+      if (selected.length < limit) {
+        addRows(scored.filter(row => !used.has(String(row.item._id))).sort(sortBy(fallbackScoreKey)))
+      }
+      return { items: selected, usedFallback: selected.length > usedPrimaryCount }
     }
-    const recommended = pick("recommended", () => true, "recommended")
-    const popular = pick("popular", row => row.score.recentActivity >= 1, "popularity")
-    const promising = pick("promising", row => row.score.ageSinceCreated <= 30, "promising")
-    const discover = pick("discover", row => row.score.exposure <= 20, "discover")
-    res.set("X-Discovery-Engine", "homepage-shelves-v1")
-    res.json({ recommended, popular, promising, discover })
+    const recommended = pick(() => true, "recommended").items
+    const popularPick = pick(row => row.score.recentActivity >= 1, "popularity", "recommended")
+    const promisingPick = pick(row => row.score.ageSinceCreated <= 30, "promising", "recommended")
+    const discoverPick = pick(row => row.score.exposure <= 20, "discover", "recommended")
+    fallbacks.popular = popularPick.usedFallback
+    fallbacks.promising = promisingPick.usedFallback
+    fallbacks.discover = discoverPick.usedFallback
+    res.set("X-Discovery-Engine", "homepage-shelves-v2-fallback")
+    res.json({
+      recommended,
+      popular: popularPick.items,
+      promising: promisingPick.items,
+      discover: discoverPick.items,
+      fallbacks,
+    })
   } catch (err) {
     console.error("Homepage discovery fetch failed:", err)
     res.status(500).json({ message: "Could not load homepage discovery shelves" })
